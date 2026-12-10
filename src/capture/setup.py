@@ -13,7 +13,7 @@ from datetime import datetime
 from multiprocessing import Process, Event
 from multiprocessing.shared_memory import ShareableList
 from pathlib import Path
-from typing import Union, List, Optional, Tuple
+from typing import Iterable, Union, List, Optional, Tuple
 
 import cv2
 import h5py
@@ -31,24 +31,41 @@ from utils.misc import PathUtils, log, env_get
 
 try:
     import pyorbbecsdk as porb
-    from misc.orbbec import frame_to_bgr_image
 except ImportError:
     log('PyORBBEC SDK not installed. Required for camera operations.', 'error')
     porb = None
-    frame_to_bgr_image = None
 
 # logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(processName)s - %(message)s')
 logging.getLogger('urllib3').setLevel(logging.WARNING)
 
+FRAME_META_FORMAT = '<fIIII'
+FRAME_META_SIZE = struct.calcsize(FRAME_META_FORMAT)
+
+
+def _as_byte_view(data: object) -> memoryview:
+    try:
+        view = memoryview(data)
+    except TypeError:
+        tobytes = getattr(data, 'tobytes', None)
+        if not callable(tobytes):
+            raise
+        view = memoryview(tobytes())
+
+    if not view.c_contiguous:
+        return memoryview(view.tobytes())
+    if view.format != 'B' or view.itemsize != 1:
+        return view.cast('B')
+    return view
+
 
 class SharedRingBuffer:
-    """Lock-free ring buffer using shared memory with atomic indexes"""
+    """Single-producer/single-consumer ring buffer using shared memory."""
 
-    def __init__(self, name: str, num_slots: int, slot_size: int, idx2ts_list: Optional[ShareableList] = None, frame_count: Optional[mp.Value] = None, meta_format: str = '<QQI', meta_size_bytes: int = 20):
+    def __init__(self, name: str, num_slots: int, slot_size: int, idx2ts_list: Optional[ShareableList] = None, frame_count: Optional[mp.Value] = None, meta_format: str = '<QQI', meta_size_bytes: int = 20, data_available: Optional[Event] = None, timestamps_available: Optional[Event] = None):
         self.name = name
         self.num_slots = num_slots
         self.slot_size = slot_size
-        self.buffer_size = num_slots * (slot_size + meta_size_bytes)  # 8 bytes for metadata
+        self.buffer_size = num_slots * (slot_size + meta_size_bytes)
         self.frame_count = frame_count
         self.meta_format = meta_format
         self.meta_size_bytes = meta_size_bytes
@@ -60,6 +77,13 @@ class SharedRingBuffer:
             )
         except FileExistsError:
             self.shm = mp.shared_memory.SharedMemory(name=self.name)
+            if self.shm.size != self.buffer_size:
+                existing_size = self.shm.size
+                self.shm.close()
+                raise RuntimeError(
+                    f"Shared-memory buffer {self.name!r} has size {existing_size}, "
+                    f"expected {self.buffer_size}"
+                )
 
         if idx2ts_list is not None:
             self.idx2ts_list = idx2ts_list
@@ -70,10 +94,26 @@ class SharedRingBuffer:
 
         self.write_idx = mp.Value('Q', 0, lock=False)
         self.read_idx = mp.Value('Q', 0, lock=False)
+        self.data_available = data_available if data_available is not None else Event()
+        self.timestamps_available = timestamps_available
 
-    def write_frame(self, data: bytes, color_timestamp: int = 0, depth_timestamp: int = 0) -> bool:
+    def write_frame(self, data: bytes | bytearray | memoryview, color_timestamp: int = 0, depth_timestamp: int = 0) -> bool:
+        return self.write_frame_parts((data,), color_timestamp, depth_timestamp)
+
+    def write_frame_parts(self, parts: Iterable[bytes | bytearray | memoryview], color_timestamp: int = 0, depth_timestamp: int = 0) -> bool:
         if (self.write_idx.value - self.read_idx.value) >= self.num_slots:
             logging.warning("Buffer overflow - dropping frame")
+            return False
+
+        views = []
+        data_len = 0
+        for part in parts:
+            view = _as_byte_view(part)
+            views.append(view)
+            data_len += view.nbytes
+
+        if data_len > self.slot_size:
+            logging.error("Frame exceeds shared-memory slot size - dropping frame")
             return False
 
         slot = self.write_idx.value % self.num_slots
@@ -81,15 +121,21 @@ class SharedRingBuffer:
 
         # Write timestamp for syncing
         if self.idx2ts_list is not None:
-            self.idx2ts_list[self.write_idx.value] = color_timestamp
+            self.idx2ts_list[self.write_idx.value % self.idx2ts_list_len] = color_timestamp
 
         # Write data
-        metadata = struct.pack(self.meta_format, color_timestamp, depth_timestamp, len(data))
+        metadata = struct.pack(self.meta_format, color_timestamp, depth_timestamp, data_len)
         self.shm.buf[offset:offset + self.meta_size_bytes] = metadata
-        self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + len(data)] = data
+        data_offset = offset + self.meta_size_bytes
+        for view in views:
+            self.shm.buf[data_offset:data_offset + view.nbytes] = view
+            data_offset += view.nbytes
         self.write_idx.value += 1
         if self.frame_count is not None:
             self.frame_count.value += 1
+        self.data_available.set()
+        if self.timestamps_available is not None:
+            self.timestamps_available.set()
         return True
 
     def read_frame(self):
@@ -101,15 +147,23 @@ class SharedRingBuffer:
 
         metadata = self.shm.buf[offset:offset + self.meta_size_bytes]
         color_timestamp, depth_timestamp, data_len = struct.unpack(self.meta_format, metadata)
+        if data_len > self.slot_size:
+            raise RuntimeError(f"Corrupt frame length {data_len} in shared-memory buffer {self.name!r}")
         data = bytes(self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + data_len])
         self.read_idx.value += 1
         return data, color_timestamp, depth_timestamp
 
     def read_frame_at_index(self, idx: int):
+        write_idx = self.write_idx.value
+        if idx < max(0, write_idx - self.num_slots) or idx >= write_idx:
+            return None, None, None
+
         slot = idx % self.num_slots
         offset = slot * (self.slot_size + self.meta_size_bytes)
         metadata = self.shm.buf[offset:offset + self.meta_size_bytes]
         color_timestamp, depth_timestamp, data_len = struct.unpack(self.meta_format, metadata)
+        if data_len > self.slot_size:
+            raise RuntimeError(f"Corrupt frame length {data_len} in shared-memory buffer {self.name!r}")
         data = bytes(self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + data_len])
         return data, color_timestamp, depth_timestamp
 
@@ -118,8 +172,15 @@ class SharedRingBuffer:
 
 
 class SharedRingBufferNas(SharedRingBuffer):
-    def __init__(self, name: str, num_slots: int = 100_000, slot_size: int = 1_000, meta_format: str = '<I', meta_size_bytes: int = 4, delimiter: str = ';'):
-        super().__init__(name, num_slots, slot_size, None, meta_format, meta_size_bytes)
+    def __init__(self, name: str, num_slots: int = 8_192, slot_size: int = 1_024, meta_format: str = '<I', meta_size_bytes: int = 4, delimiter: str = ';', data_available: Optional[Event] = None):
+        super().__init__(
+            name=name,
+            num_slots=num_slots,
+            slot_size=slot_size,
+            meta_format=meta_format,
+            meta_size_bytes=meta_size_bytes,
+            data_available=data_available,
+        )
         self.delimiter = delimiter
 
     def write_frame(self, *paths: str) -> bool:
@@ -132,10 +193,14 @@ class SharedRingBufferNas(SharedRingBuffer):
 
         # Metadata: timestamp (unsigned int) and data length (unsigned int)
         data = self.delimiter.join([str(p) for p in paths]).encode('utf-8')
+        if len(data) > self.slot_size:
+            log(f"[{self.__class__.__name__}::write_frame] NAS paths exceed shared-memory slot size", 'error')
+            return False
         metadata = struct.pack(self.meta_format, len(data))
         self.shm.buf[offset:offset + self.meta_size_bytes] = metadata
         self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + len(data)] = data
         self.write_idx.value += 1
+        self.data_available.set()
         return True
 
     def read_frame(self):
@@ -147,6 +212,8 @@ class SharedRingBufferNas(SharedRingBuffer):
 
         metadata = self.shm.buf[offset:offset + self.meta_size_bytes]
         data_len, = struct.unpack(self.meta_format, metadata)
+        if data_len > self.slot_size:
+            raise RuntimeError(f"Corrupt path length {data_len} in shared-memory buffer {self.name!r}")
         data = tuple(bytes(self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + data_len]).decode('utf-8').split(self.delimiter))
         self.read_idx.value += 1
         return data
@@ -202,14 +269,12 @@ class NASUploader(Process):
                 if not self.store_using_h5:
                     self.nas_fs.mkdir(self.nas_fs.get_root() / 'raw_color', parents=True)
                     self.nas_fs.mkdir(self.nas_fs.get_root() / 'raw_depth', parents=True)
-                    self.nas_fs.mkdir(self.nas_fs.get_root() / 'raw_ir', parents=True)
                 for cam_name in self.cam_names:
                     if self.store_using_h5:
                         self.nas_fs.mkdir(self.nas_fs.get_root() / cam_name)
                     else:
                         self.nas_fs.mkdir(self.nas_fs.get_root() / 'raw_color' / cam_name)
                         self.nas_fs.mkdir(self.nas_fs.get_root() / 'raw_depth' / cam_name)
-                        self.nas_fs.mkdir(self.nas_fs.get_root() / 'raw_ir' / cam_name)
             else:
                 # noinspection PyCallingNonCallable
                 self.nas_fs = FileStation(
@@ -228,35 +293,27 @@ class NASUploader(Process):
                 self.nas_root = self.nas_root + '/' + self.experiment_name
                 self.nas_fs.create_folder(self.nas_root, 'raw_color')
                 self.nas_fs.create_folder(self.nas_root, 'raw_depth')
-                self.nas_fs.create_folder(self.nas_root, 'raw_ir')
                 for cam_name in self.cam_names:
                     if self.store_using_h5:
                         self.nas_fs.create_folder(self.nas_root, cam_name)
                     else:
                         self.nas_fs.create_folder(f'{self.nas_root}/raw_color', cam_name)
                         self.nas_fs.create_folder(f'{self.nas_root}/raw_depth', cam_name)
-                        self.nas_fs.create_folder(f'{self.nas_root}/raw_ir', cam_name)
                 log(f"[{self.__class__.__name__}::run] Connected to NAS at: \"{self.nas_root}\"", 'info')
         except Exception as e:
             log(f"[{self.__class__.__name__}::run] Failed to connect to NAS: {e}", 'error')
             os._exit(-1)
 
-        t = time.time()
         while True:
+            data_available = self.buffers[0].data_available
+            data_available.clear()
             n_polled = self._poll()
+            remaining_frames = sum(buf.write_idx.value - buf.read_idx.value for buf in self.buffers)
             if self.termination_event.is_set():
-                remaining_frames = sum([buf.write_idx.value - buf.read_idx.value for buf in self.buffers])
-                if time.time() - t > 30:
-                    log(f"[{self.__class__.__name__}::run] Remaining files in queue: {remaining_frames}", 'warning')
-                    t = time.time()
                 if remaining_frames == 0:
                     break
-                if n_polled == 0:
-                    time.sleep(0.1)
-                    n_polled = self._poll()
-                    if n_polled == 0:
-                        log(f"[{self.__class__.__name__}::run] No files processed - terminating", 'warning')
-                        break
+            if n_polled == 0:
+                data_available.wait(timeout=0.1)
             # try:
             # except Exception as e:
             #     # Handle errors (e.g., log the error, retry the transfer)
@@ -264,18 +321,20 @@ class NASUploader(Process):
 
 
 class SyncProcess(Process):
-    def __init__(self, buffers: List[SharedRingBuffer], file_path: Path, termination_event: Event):
+    def __init__(self, buffers: List[SharedRingBuffer], file_path: Path, termination_event: Event, timestamps_available: Optional[Event] = None):
         assert all(hasattr(buf, 'idx2ts_list') and isinstance(buf.idx2ts_list, ShareableList) for buf in buffers), "All buffers must have an initialized idx2ts_list."
         super().__init__(daemon=True)
 
         self.idx2ts_lists = [buf.idx2ts_list for buf in buffers]
-        self.cam_ids = [int(buf.name.split('_')[0].replace('cam', '')) for buf in buffers] # TODO: check me
+        self.cam_ids = list(range(len(buffers)))
         self.write_pos_list = [buf.write_idx for buf in buffers]
         self.termination_event = termination_event
+        self.timestamps_available = timestamps_available if timestamps_available is not None else Event()
         self.file_fpath = file_path
         self._file = None
 
         self.num_cameras = len(self.cam_ids)
+        self.cluster_format = '<QQI' + 'IQQ' * self.num_cameras
         # Record layout: min_ts (Q), max_ts (Q), num_cams (I),
         # then for each camera: cam_idx (I), ts (Q), write_idx (Q)
         self.record_size = 8 + 8 + 4 + self.num_cameras * (4 + 8 + 8)
@@ -299,8 +358,7 @@ class SyncProcess(Process):
 
     def sig_handler(self, signum, frame):
         if signum in (signal.SIGTERM, signal.SIGINT):
-            self.terminate()
-            os._exit(0)
+            self.termination_event.set()
 
     def _flush_cluster(self, idx):
         """
@@ -324,7 +382,6 @@ class SyncProcess(Process):
         mark flushed, and remove from unflushed_indices.
         """
         cl = self.clusters[idx]
-        fmt = '<QQI' + 'IQQ' * self.num_cameras
         members = cl["members"]
         count = len(members)
         tup = [cl["min_ts"], cl["max_ts"], count]
@@ -334,14 +391,14 @@ class SyncProcess(Process):
                 tup += [cam, ts_i, idx_i]
             else:
                 tup += [cam, 0, 0]
-        packed = struct.pack(fmt, *tup)
+        packed = struct.pack(self.cluster_format, *tup)
 
         # write to binary file
         self._file.write(packed)
         # write to ShareableList
         pos = self.cluster_write_pos.value
-        if len(cl['member']) == self.num_cameras and pos < self.max_clusters:  # only write complete clusters to the shared list
-            self.cluster_sl[pos] = packed
+        if len(cl['members']) == self.num_cameras:
+            self.cluster_sl[pos % self.max_clusters] = packed
             self.cluster_write_pos.value = pos + 1
 
         cl["flushed"] = True
@@ -356,6 +413,14 @@ class SyncProcess(Process):
         pos = bisect_right(self.unflushed_indices, idx)
         self.unflushed_indices.insert(pos, idx)
 
+    def _prune_flushed_prefix(self):
+        prune_count = 0
+        while prune_count < len(self.clusters) and self.clusters[prune_count]["flushed"]:
+            prune_count += 1
+        if prune_count:
+            del self.clusters[:prune_count]
+            self.unflushed_indices = [idx - prune_count for idx in self.unflushed_indices]
+
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
         signal.signal(signal.SIGINT, self.sig_handler)
@@ -365,12 +430,21 @@ class SyncProcess(Process):
 
         try:
             while True:
+                self.timestamps_available.clear()
                 any_new = False
                 # 1) Read new timestamps and assign to clusters
                 for cam_id, sl in enumerate(self.idx2ts_lists):
                     wp = self.write_pos_list[cam_id].value
+                    if wp - processed[cam_id] > len(sl):
+                        skipped = wp - processed[cam_id] - len(sl)
+                        log(
+                            f"Sync timestamp backlog exceeded capacity for camera {cam_id}; "
+                            f"skipping {skipped} timestamps",
+                            'error',
+                        )
+                        processed[cam_id] = wp - len(sl)
                     while processed[cam_id] < wp:
-                        ts = sl[processed[cam_id]]
+                        ts = sl[processed[cam_id] % len(sl)]
                         idx = processed[cam_id]
                         processed[cam_id] += 1
                         any_new = True
@@ -390,7 +464,7 @@ class SyncProcess(Process):
                         last_idx = len(self.clusters) - 1
                         last = self.clusters[last_idx]
 
-                        # If ts is far to the right → create new cluster
+                        # If ts is far to the right, create a new cluster.
                         if ts > last["max_ts"] + 16:
                             # create new cluster
                             new_cl = {
@@ -402,16 +476,15 @@ class SyncProcess(Process):
                             self.clusters.append(new_cl)
                             self._insert_unflushed(len(self.clusters) - 1)
                         else:
-                            # Check if ts fits into last by <=10 from max or <=10 from min
+                            # Check if ts fits into the last cluster within 16 timestamp units.
                             if (last["min_ts"] - 16) <= ts <= (last["max_ts"] + 16):
                                 last["members"][cam_id] = (ts, idx)
                                 if ts < last["min_ts"]:
                                     last["min_ts"] = ts
                                 if ts > last["max_ts"]:
                                     last["max_ts"] = ts
-                                # after updating last, flush if complete? no, we wait until explicit flush call
                             else:
-                                # ts is left of last.min_ts -10 → search backwards
+                                # Search earlier clusters before creating a left-sorted cluster.
                                 placed = False
                                 for back_idx in range(last_idx - 1, -1, -1):
                                     cl = self.clusters[back_idx]
@@ -439,24 +512,20 @@ class SyncProcess(Process):
                                            self.clusters[insert_i]["min_ts"] <= ts):
                                         insert_i += 1
                                     self.clusters.insert(insert_i, new_cl)
-                                    self._insert_unflushed(insert_i)
-                                    # adjust unflushed indices > insert_i by +1
+                                    # Keep existing entries aligned with their clusters.
                                     for i, u in enumerate(self.unflushed_indices):
-                                        if u > insert_i:
+                                        if u >= insert_i:
                                             self.unflushed_indices[i] = u + 1
+                                    self._insert_unflushed(insert_i)
 
-                        # Attempt to flush clusters if needed:
-                        # If the last cluster in sequence is now complete (i.e., has all cameras),
-                        # flush it and all prior unflushed clusters.
-                        # we only need to check clusters that might have become complete:
-                        # last cluster or any we just inserted/updated
-                        # so gather indices of all clusters updated above
-                        # for simplicity, check last and all unflushed
+                        # Flush any cluster completed by this timestamp.
                         to_check = self.unflushed_indices.copy()
                         for cl_idx in to_check:
                             cl = self.clusters[cl_idx]
                             if len(cl["members"]) == self.num_cameras:
                                 self._flush_cluster(cl_idx)
+
+                self._prune_flushed_prefix()
 
                 # 2) Termination logic: if event set and no new data left, break
                 if self.termination_event.is_set():
@@ -469,7 +538,7 @@ class SyncProcess(Process):
                         break
 
                 if not any_new:
-                    time.sleep(0.001)
+                    self.timestamps_available.wait(timeout=0.1)
         except Exception as e:
             try:
                 log(f"Sync process failed: {e}", "critical")
@@ -486,16 +555,14 @@ class SyncProcess(Process):
 
 
 class MonitorProcess(Process):
-    def __init__(self, buffers: List[SharedRingBuffer], sync_list: ShareableList, sync_list_head: mp.Value, video_fpath: Path, is_recording: mp.Value, start_time: mp.Value, frame_counts: List[mp.Value], termination_event: Event, window_name: str = 'CaptureStudio', fullscreen: bool = False):
+    def __init__(self, buffers: List[SharedRingBuffer], sync_list: ShareableList, sync_list_head: mp.Value, video_fpath: Path, termination_event: Event, fps: int = 30, window_name: str = 'CaptureStudio', fullscreen: bool = False):
         super().__init__(daemon=True)
         self.buffers = buffers
         self.sync_list = sync_list
         self.sync_list_head = sync_list_head
         self.video_fpath = video_fpath
-        self.is_recording = is_recording
-        self.start_time = start_time
-        self.frame_counts = frame_counts
         self.termination_event = termination_event
+        self.fps = fps
         self.window_name = window_name
         self.fullscreen = fullscreen
 
@@ -540,6 +607,7 @@ class MonitorProcess(Process):
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
         signal.signal(signal.SIGINT, self.sig_handler)
+        video_writer = None
         try:
             # Calculate grid dimensions (e.g., 3x4 for 12 cameras)
             grid_rows = 4
@@ -566,16 +634,22 @@ class MonitorProcess(Process):
             sync_data_fmt = '<QQI' + 'IQQ' * len(self.buffers)
             # initialize video writer
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            video_writer = cv2.VideoWriter(str(self.video_fpath), fourcc, 10.0, (window_width, window_height))
+            video_writer = cv2.VideoWriter(str(self.video_fpath), fourcc, float(self.fps), (window_width, window_height))
+            if not video_writer.isOpened():
+                raise RuntimeError(f"Could not open monitor video writer at {self.video_fpath}")
+            last_cluster_pos = 0
             while not self.termination_event.is_set():
                 # get last available cluster of frames
-                if self.sync_list_head.value <= 0:
+                cluster_pos = self.sync_list_head.value
+                if cluster_pos <= last_cluster_pos:
+                    time.sleep(0.01)
                     continue
 
                 # Get last cluster of frames
-                last_cluster_data_packed = self.sync_list[self.sync_list_head.value - 1]
+                last_cluster_data_packed = self.sync_list[(cluster_pos - 1) % len(self.sync_list)]
+                last_cluster_pos = cluster_pos
                 sync_data = struct.unpack(sync_data_fmt, last_cluster_data_packed)
-                min_ts, max_ts, num_cams = sync_data[:3]
+                num_cams = sync_data[2]
                 sync_data = sync_data[3:]
                 # Check if all cameras are present
                 if num_cams != len(self.buffers):
@@ -583,25 +657,30 @@ class MonitorProcess(Process):
 
                 # Get actual frames
                 for i in range(len(self.buffers)):
-                    cam_idx, ts, buffer_idx = sync_data[i * 3:i * 3 + 3]
+                    cam_idx, _, buffer_idx = sync_data[i * 3:i * 3 + 3]
                     data = self.buffers[cam_idx].read_frame_at_index(buffer_idx)
+                    if data[0] is None:
+                        continue
 
                     # Unpack data
-                    meta_size = struct.calcsize('<fIIII')
-                    depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack('<fIIII', data[:meta_size])
+                    depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack(FRAME_META_FORMAT, data[:FRAME_META_SIZE])
 
                     # get color frame
-                    color_data_bytes = data[meta_size:meta_size + color_data_len]
+                    color_data_bytes = data[FRAME_META_SIZE:FRAME_META_SIZE + color_data_len]
                     color_frame = cv2.imdecode(np.frombuffer(color_data_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+                    if color_frame is None:
+                        log(f"Monitor received an invalid color frame for camera {cam_idx}", 'warning')
+                        continue
                     color_frame = cv2.resize(color_frame, (color_frame_width, color_frame_height))
 
                     # get depth frame
                     if depth_data_len > 0:
-                        depth_data_bytes = data[meta_size + color_data_len:meta_size + color_data_len + depth_data_len]
+                        depth_data_bytes = data[FRAME_META_SIZE + color_data_len:FRAME_META_SIZE + color_data_len + depth_data_len]
                         depth_data = ((np.frombuffer(depth_data_bytes, dtype=np.uint16).reshape((depth_height, depth_width)).astype(np.float32).clip(200, 5_000) - 200) / (5_000 - 200) * 255).astype(np.uint8)
                         depth_frame = cv2.applyColorMap(depth_data, cv2.COLORMAP_JET)
                         depth_frame = cv2.resize(depth_frame, (depth_frame_width, depth_frame_height))
-                        color_frame[-depth_height:, -depth_width:, :] = depth_frame[:, :, :3]
+                        overlay_height, overlay_width = depth_frame.shape[:2]
+                        color_frame[-overlay_height:, -overlay_width:, :] = depth_frame[:, :, :3]
 
                     # Calculate grid position
                     row = cam_idx // grid_cols
@@ -610,35 +689,9 @@ class MonitorProcess(Process):
                     # Place the frame in the grid
                     grid_image[row * color_frame_height:(row + 1) * color_frame_height, col * color_frame_width:(col + 1) * color_frame_width, :] = color_frame[:, :, :3]
 
-                    # # Add overlays (frame rate, buffer status, etc.)
-                    # font_color = font_color_green if self.is_recording.value else font_color_red
-                    # #   - camera ID
-                    # cam_id_text = f"Cam {i + 1:03d}"
-                    # cv2.putText(grid_image, cam_id_text, (col * color_width + 10, row * color_height + 15),
-                    #             font, font_scale, font_color, font_thickness)
-                    # #   - fps
-                    # fps = self.frame_counts[i].value / max(1, time.time() - self.start_time.value)
-                    # fps_text = f"FPS: {fps:.1f}"
-                    # cv2.putText(grid_image, fps_text, (col * color_width + 10, row * color_height + 30),
-                    #             font, font_scale, font_color, font_thickness)
-                    # #   - buffer usage
-                    # frames_behind = buffer.write_idx.value - buffer.read_idx.value
-                    # buffer_usage = min(100, int(frames_behind / buffer.num_slots * 100))
-                    # buffer_text = f"Buffer: {buffer_usage}%"
-                    # cv2.putText(grid_image, buffer_text, (col * color_width + 10, row * color_height + 45),
-                    #             font, font_scale, font_color, font_thickness)
-                    # #   - frames captured
-                    # frames_captured = int(self.frame_counts[i].value)
-                    # frames_captured_text = f"T={frames_captured:05d}"
-                    # cv2.putText(grid_image, frames_captured_text, (col * color_width + 10, row * color_height + 60),
-                    #             font, font_scale, font_color, font_thickness)
-
                 # Display the grid
                 cv2.imshow(self.window_name, grid_image)
                 video_writer.write(grid_image)
-
-                # Sleep to simulate lower fps
-                time.sleep(0.01)
 
                 # Check for key presses (e.g., to quit)
                 if cv2.waitKey(1) == ord('q'):
@@ -646,25 +699,23 @@ class MonitorProcess(Process):
         except Exception as e:
             log(f"Monitor process failed: {e}", 'critical')
         finally:
-            video_writer.release()
+            if video_writer is not None:
+                video_writer.release()
             cv2.destroyAllWindows()
 
 
 # noinspection PyUnresolvedReferences
 class CameraProducer(Process):
     """Handles camera acquisition and frame writing to shared memory"""
-    PROFILE_META = None
 
     def __init__(self,
                  camera_id: int,
                  camera_sn: str,
                  config: dict,
                  ring_buffer: SharedRingBuffer,
-                 imu_ring_buffer: SharedRingBuffer,
                  fs: LocalFilesystem,
                  termination_event: Event,
                  start_barrier: mp.Barrier,
-                 color_quality: int = 90,
                  color_resolution: tuple = (1920, 1080),
                  color_fps: int = 30,
                  depth_resolution: tuple = (640, 576),
@@ -675,13 +726,9 @@ class CameraProducer(Process):
         self.camera_sn = camera_sn
         self.config = config
         self.ring_buffer = ring_buffer
-        self.imu_ring_buffer = imu_ring_buffer
         self.termination_event = termination_event
-        self.color_quality = color_quality
         self.fs = fs
         self.start_barrier = start_barrier
-        self.rotation = config.get('rotate', 0)
-        self.frame_count = 0
         self.degraded_mode = False
         self.pipeline: Optional[porb.Pipeline] = None
         self.is_stopped = True
@@ -691,7 +738,6 @@ class CameraProducer(Process):
         self.color_fps = color_fps
         self.depth_resolution = depth_resolution
         self.depth_fps = depth_fps
-        self.fps_synced = self.color_fps == self.depth_fps
         self.use_depth = use_depth
 
     def terminate(self):
@@ -702,7 +748,7 @@ class CameraProducer(Process):
             self.pipeline.stop()
             self.is_stopped = True
             log(f"[{self.__class__.__name__}::terminate] Camera {self.camera_id:03d} ({self.camera_sn}) stopped "
-                f"(written {self.ring_buffer.read_idx.value} out of {self.ring_buffer.read_idx.value} frames).",
+                f"(captured {self.ring_buffer.write_idx.value}, consumed {self.ring_buffer.read_idx.value} frames).",
                 'debug')
 
     def sig_handler(self, signum, frame):
@@ -721,14 +767,11 @@ class CameraProducer(Process):
             # Initialize camera
             ctx = porb.Context()
             device: porb.Device = ctx.query_devices().get_device_by_serial_number(self.camera_sn)
-            # sync device's timestamp with host
-            # device.timestamp_reset()
             # create pipeline
             pipeline = porb.Pipeline(device)
             self.pipeline = pipeline
             # Apply camera configuration
             orb_config, orb_profile_meta = self._configure_camera(device, pipeline)
-            # align_filter = porb.AlignFilter(align_to_stream=porb.OBStreamType.COLOR_STREAM)
             self.profile_path.parent.mkdir(exist_ok=True)
             with open(self.profile_path, 'w') as f:
                 json.dump(orb_profile_meta, f, indent=2)
@@ -739,20 +782,8 @@ class CameraProducer(Process):
                     return
 
                 try:
-                    # accel_frame = frame.get_frame(porb.OBFrameType.ACCEL_FRAME)
-                    # gyro_frame = frame.get_frame(porb.OBFrameType.GYRO_FRAME)
-                    # if accel_frame is not None or gyro_frame is not None:
-                    #     self._process_imu_frame(accel_frame.as_accel_frame() if accel_frame is not None else None, gyro_frame.as_gyro_frame() if gyro_frame is not None else None)
-
                     color_frame = frame.get_color_frame()
                     depth_frame = frame.get_depth_frame()
-
-                    # if (self.fps_synced and color_frame and depth_frame) or (not self.fps_synced and color_frame):
-                    # d2c first
-                    # frame = align_filter.process(frame).as_frame_set()
-                    # color_frame = frame.get_color_frame()
-                    # depth_frame = frame.get_depth_frame()
-                    # process the aligned frames
                     self._process_frames(color_frame, depth_frame)
                 except Exception as _e:
                     logging.error(f"Frame processing error: {_e}")
@@ -767,8 +798,7 @@ class CameraProducer(Process):
             self.is_stopped = False
             log(f"[{self.__class__.__name__}::run] Camera {self.camera_sn} started", 'debug')
 
-            while not self.termination_event.is_set():
-                time.sleep(0.001)
+            self.termination_event.wait()
 
         except Exception as e:
             logging.critical(f"[{self.__class__.__name__}::run] Camera {self.camera_sn} failed: {e}", exc_info=e)
@@ -802,8 +832,6 @@ class CameraProducer(Process):
             setattr(sync_config, key, value)
 
         device.set_multi_device_sync_config(sync_config)
-        # sync timestamps
-        # device.timestamp_reset()
         device.timer_sync_with_host()
         # set depth sensor properties
         if device.is_property_supported(porb.OBPropertyID.OB_PROP_MIN_DEPTH_INT, porb.OBPermissionType.PERMISSION_READ_WRITE) and \
@@ -847,10 +875,6 @@ class CameraProducer(Process):
             log(f'[{self.__class__.__name__}::_configure_camera] Using depth profile: {d_profile.get_width()}x{d_profile.get_height()}@{d_profile.get_fps()}_{d_profile.get_format()}')
             config.set_align_mode(porb.OBAlignMode.SW_MODE)
             config.set_depth_scale_require(True)
-        # config.enable_gyro_stream(porb.OBGyroFullScaleRange.FS_16dps, porb.OBGyroSampleRate.SAMPLE_RATE_1_KHZ)
-        # log(f'[{self.__class__.__name__}::_configure_camera] Using GYRO profile: {porb.OBGyroFullScaleRange.FS_16dps.name}@{porb.OBGyroSampleRate.SAMPLE_RATE_1_KHZ.name.replace("SAMPLE_RATE_", "")}')
-        # config.enable_accel_stream(porb.OBAccelFullScaleRange.ACCEL_FS_2g, porb.OBGyroSampleRate.SAMPLE_RATE_1_KHZ)
-        # log(f'[{self.__class__.__name__}::_configure_camera] Using ACCEL profile: {porb.OBAccelFullScaleRange.ACCEL_FS_2g.name}@{porb.OBGyroSampleRate.SAMPLE_RATE_1_KHZ.name.replace("SAMPLE_RATE_", "")}')
         config.set_frame_aggregate_output_mode(porb.OBFrameAggregateOutputMode.FULL_FRAME_REQUIRE)
         # get profile metadata
         c_intri = c_profile.get_intrinsic()
@@ -915,58 +939,33 @@ class CameraProducer(Process):
             )
         return config, profile_meta
 
-    def _process_imu_frame(self, accel_frame, gyro_frame):
-        try:
-            if accel_frame is not None:
-                accel_index = int(accel_frame.get_index())
-                accel_ts = int(accel_frame.get_timestamp())
-                accel_x, accel_y, accel_z = accel_frame.get_x(), accel_frame.get_y(), accel_frame.get_z()
-            else:
-                accel_index, accel_ts = 0, 0
-                accel_x, accel_y, accel_z = 0.0, 0.0, 0.0
-            if gyro_frame is not None:
-                gyro_index = gyro_frame.get_index()
-                gyro_ts = int(gyro_frame.get_timestamp())
-                gyro_x, gyro_y, gyro_z = gyro_frame.get_x(), gyro_frame.get_y(), gyro_frame.get_z()
-            else:
-                gyro_index, gyro_ts = 0, 0
-                gyro_x, gyro_y, gyro_z = 0.0, 0.0, 0.0
-            imu_data = struct.pack('<QfffQfff', accel_index, accel_x, accel_y, accel_z, gyro_index, gyro_x, gyro_y, gyro_z)
-            if not self.imu_ring_buffer.write_frame(imu_data, accel_ts, gyro_ts):
-                log(f"[{self.__class__.__name__}::_process_imu_frame] Camera {self.camera_sn} IMU buffer full - frame dropped", 'warning')
-        except Exception as e:
-            log(f"[{self.__class__.__name__}::_process_imu_frame] Camera {self.camera_sn} IMU frame processing error: {e}", 'error', exc_info=e)
-
     def _process_frames(self, color_frame, depth_frame=None):
         try:
-            # Process color frame
-            color_data_bytes = color_frame.get_data().tobytes()
+            color_data = _as_byte_view(color_frame.get_data())
+            color_data_len = color_data.nbytes
             color_ts = int(color_frame.get_timestamp())
 
-            # Process depth frame
             if not self.use_depth or depth_frame is None:
-                depth_data_bytes = bytes('\x00'.encode())  # null byte
+                depth_data = b'\0'
                 depth_scale = float(0)
                 depth_width, depth_height = 0, 0
                 depth_ts = 0
             else:
-                depth_data_bytes = depth_frame.get_data().tobytes()
+                depth_data = _as_byte_view(depth_frame.get_data())
                 depth_scale = depth_frame.get_depth_scale()
                 depth_width, depth_height = depth_frame.get_width(), depth_frame.get_height()
                 depth_ts = int(depth_frame.get_timestamp())
+            depth_data_len = memoryview(depth_data).nbytes
 
-            # Pack data with zero-copy
-            frame_meta = struct.pack('<fIIII', depth_scale, depth_width, depth_height, len(color_data_bytes), len(depth_data_bytes))
-            packed = frame_meta + color_data_bytes + depth_data_bytes
+            frame_meta = struct.pack('<fIIII', depth_scale, depth_width, depth_height, color_data_len, depth_data_len)
             if color_ts == depth_ts == 0:
                 color_ts = depth_ts = self._fallback_ts
                 if color_ts == 0:
                     log(f'[{self.__class__.__name__}::_process_frames] Fallback timestamp activated for camera {self.camera_id} ({self.camera_sn})', 'warning')
                 self._fallback_ts += 1
 
-            if not self.ring_buffer.write_frame(packed, color_ts, depth_ts):
+            if not self.ring_buffer.write_frame_parts((frame_meta, color_data, depth_data), color_ts, depth_ts):
                 log(f"[{self.__class__.__name__}::_process_frames] Camera {self.camera_sn} buffer full - frame dropped", 'warning')
-            self.frame_count += 1
 
         except Exception as e:
             log(f"[{self.__class__.__name__}::_process_frames] Camera {self.camera_sn} frame processing error: {e}", 'error', exc_info=e)
@@ -994,7 +993,7 @@ class StorageConsumer(Process):
         self.batch_size = batch_size
         self.save_raw_frames = save_raw_frames
         self.batch = []
-        self.last_flush = time.time()
+        self.last_flush = time.monotonic()
         self.nas_buffer = nas_buffer
         self.use_depth = use_depth
 
@@ -1012,9 +1011,8 @@ class StorageConsumer(Process):
             if data:
                 self.batch.append((data, color_timestamp, depth_timestamp))
             # Flush based on size or time
-            if len(self.batch) >= self.batch_size or (time.time() - self.last_flush) > 1.0:
+            if len(self.batch) >= self.batch_size or (time.monotonic() - self.last_flush) > 1.0:
                 self._flush_batch()
-            time.sleep(0.001)
         self._flush_batch()
 
     def sig_handler(self, signum, frame):
@@ -1032,24 +1030,35 @@ class StorageConsumer(Process):
                 (self.fs.get_root() / 'raw_color' / self.cam_name).mkdir(parents=True, exist_ok=True)
                 if self.use_depth:
                     (self.fs.get_root() / 'raw_depth' / self.cam_name).mkdir(parents=True, exist_ok=True)
-                (self.fs.get_root() / 'raw_ir' / self.cam_name).mkdir(parents=True, exist_ok=True)
             else:
                 (self.fs.get_root() / self.cam_name).mkdir(parents=True, exist_ok=True)
 
-            while not self.termination_event.is_set() or self.ring_buffer.write_idx.value > self.ring_buffer.read_idx.value:
-                data, color_timestamp, depth_timestamp = self.ring_buffer.read_frame()
-                if data:
+            while True:
+                self.ring_buffer.data_available.clear()
+                received_frame = False
+                while True:
+                    data, color_timestamp, depth_timestamp = self.ring_buffer.read_frame()
+                    if data is None:
+                        break
+                    received_frame = True
                     self.batch.append((data, color_timestamp, depth_timestamp))
 
-                # Flush based on size or time
-                if len(self.batch) >= self.batch_size:
+                    if len(self.batch) >= self.batch_size:
+                        self._flush_batch()
+
+                if self.termination_event.is_set() and self.ring_buffer.read_idx.value >= self.ring_buffer.write_idx.value:
                     self._flush_batch()
-                time.sleep(0.001)
-            # Final flush
-            self._flush_batch()
+                    break
+
+                if self.batch and time.monotonic() - self.last_flush >= 1.0:
+                    self._flush_batch()
+
+                if not received_frame:
+                    self.ring_buffer.data_available.wait(timeout=0.1)
 
         except Exception as e:
             log(f"Storage consumer failed: {e}", 'critical', exc_info=e)
+            raise
 
     def _flush_batch(self):
         if not self.batch:
@@ -1062,9 +1071,10 @@ class StorageConsumer(Process):
                 self._save_hdf5_batch()
 
             self.batch.clear()
-            self.last_flush = time.time()
+            self.last_flush = time.monotonic()
         except Exception as e:
             log(f'[{self.__class__.__name__}::_flush_batch] Batch storage failed: {e}', 'error', exc_info=e)
+            raise
 
     def _save_hdf5_batch(self):
         first_color_ts, last_color_ts = self.batch[0][1], self.batch[-1][1]
@@ -1076,12 +1086,11 @@ class StorageConsumer(Process):
         depth_group = None
         with h5py.File(path, 'w') as hf:
             color_group = hf.create_group('color')
-            for i, (data, color_timestamp, depth_timestamp) in enumerate(self.batch):
+            for data, color_timestamp, depth_timestamp in self.batch:
                 # Unpack data
-                meta_size = struct.calcsize('<fIIII')
-                depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack('<fIIII', data[:meta_size])
+                depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack(FRAME_META_FORMAT, data[:FRAME_META_SIZE])
                 # Store color data
-                color_data_bytes = data[meta_size:meta_size + color_data_len]
+                color_data_bytes = data[FRAME_META_SIZE:FRAME_META_SIZE + color_data_len]
                 color_data = np.frombuffer(color_data_bytes, dtype=np.uint8)
                 color_group.create_dataset(str(color_timestamp), data=color_data)
                 # Store depth data
@@ -1089,13 +1098,12 @@ class StorageConsumer(Process):
                     if not depth_group_created:
                         depth_group = hf.create_group('depth')
                         depth_group_created = True
-                    depth_data_bytes = data[meta_size + color_data_len:meta_size + color_data_len + depth_data_len]
+                    depth_data_bytes = data[FRAME_META_SIZE + color_data_len:FRAME_META_SIZE + color_data_len + depth_data_len]
                     depth_data = np.frombuffer(depth_data_bytes, dtype=np.uint16).reshape((depth_height, depth_width))
-                    depth_group.create_dataset(str(depth_timestamp), data=depth_data)
-                    depth_group[str(depth_timestamp)].attrs['scale'] = depth_scale
-                    depth_group[str(depth_timestamp)].attrs['width'] = depth_width
-                    depth_group[str(depth_timestamp)].attrs['height'] = depth_height
-            hf.close()
+                    depth_dataset = depth_group.create_dataset(str(depth_timestamp), data=depth_data)
+                    depth_dataset.attrs['scale'] = depth_scale
+                    depth_dataset.attrs['width'] = depth_width
+                    depth_dataset.attrs['height'] = depth_height
 
         # inform NAS uploader
         if self.nas_buffer is not None:
@@ -1104,21 +1112,17 @@ class StorageConsumer(Process):
     def _save_raw_frames(self):
         for data, color_timestamp, depth_timestamp in self.batch:
             # Unpack data
-            meta_size = struct.calcsize('<fIIII')
-            depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack('<fIIII', data[:meta_size])
+            depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack(FRAME_META_FORMAT, data[:FRAME_META_SIZE])
 
             # Extract color data
-            color_data_bytes = data[meta_size:meta_size + color_data_len]
-            # color_img = cv2.imdecode(np.frombuffer(color_data_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-            # Save color frame
+            color_data_bytes = data[FRAME_META_SIZE:FRAME_META_SIZE + color_data_len]
             color_path = self.fs.get_root() / 'raw_color' / self.cam_name / self.store_frame_format.format(frame=int(color_timestamp))
             with open(color_path, 'wb') as f:
                 f.write(color_data_bytes)
-            # cv2.imwrite(str(color_path), color_img)
 
             # Extract depth data
             if self.use_depth and depth_width > 1 and depth_height > 1:
-                depth_data_bytes = data[meta_size + color_data_len:meta_size + color_data_len + depth_data_len]
+                depth_data_bytes = data[FRAME_META_SIZE + color_data_len:FRAME_META_SIZE + color_data_len + depth_data_len]
                 depth_data = np.frombuffer(depth_data_bytes, dtype=np.uint16).reshape((depth_height, depth_width))
                 # Save depth frame
                 depth_path = (self.fs.get_root() / 'raw_depth' / self.cam_name / self.store_frame_format.format(frame=int(depth_timestamp))).with_suffix('.npy')
@@ -1127,36 +1131,9 @@ class StorageConsumer(Process):
             # inform NAS uploader
             if self.nas_buffer is not None:
                 if depth_width > 1 and depth_height > 1:
-                    self.nas_buffer.write_frame(str(color_path), str(depth_path))  # , str(ir_path))
+                    self.nas_buffer.write_frame(str(color_path), str(depth_path))
                 else:
                     self.nas_buffer.write_frame(str(color_path))
-
-
-class IMUStorageConsumer(StorageConsumer):
-    def _write_batch_to_csv(self, store_folder: Path) -> None:
-        first_accel_ts, last_accel_ts = self.batch[0][1], self.batch[-1][1]
-        first_gyro_ts, last_gyro_ts = self.batch[0][2], self.batch[-1][2]
-        first_ts, last_ts = min(first_accel_ts, first_gyro_ts), max(last_accel_ts, last_gyro_ts)
-
-        imu_path = store_folder / f'{first_ts:08d}-{last_ts:08d}.csv'
-        with open(imu_path, 'w') as f:
-            # Write CSV header
-            f.write("accel_timestamp,accel_x,accel_y,accel_z,gyro_timestamp,gyro_x,gyro_y,gyro_z\n")
-            for data, accel_timestamp, gyro_timestamp in self.batch:
-                meta_size = struct.calcsize('<QfffQfff')
-                accel_index, accel_x, accel_y, accel_z, gyro_index, gyro_x, gyro_y, gyro_z = struct.unpack('<QfffQfff', data[:meta_size])
-                # Write one line per IMU sample
-                f.write(f"{accel_index},{accel_x:.6f},{accel_y:.6f},{accel_z:.6f},{gyro_index},{gyro_x:.6f},{gyro_y:.6f},{gyro_z:.6f}\n")
-
-        # inform NAS uploader
-        if self.nas_buffer is not None:
-            self.nas_buffer.write_frame(str(imu_path))
-
-    def _save_hdf5_batch(self):
-        self._write_batch_to_csv(self.fs.get_root() / self.cam_name)
-
-    def _save_raw_frames(self):
-        self._write_batch_to_csv(self.fs.get_root() / 'raw_ir' / self.cam_name)
 
 
 class CaptureSystem:
@@ -1172,8 +1149,8 @@ class CaptureSystem:
                  use_4k_color: bool = False,
                  use_1k_depth: bool = False,
                  sync_color_fps_to_depth: bool = False,
-                 num_mem_slots: int = 1_000,  # 1000 slots per camera
-                 slot_size_mb: int = 8,  # 6 MB per slot
+                 num_mem_slots: int = 64,
+                 slot_size_mb: int = 8,
                  storage_batch_size: int = 100,
                  store_using_h5: bool = False,
                  nas_root: Optional[str] = None,
@@ -1206,15 +1183,18 @@ class CaptureSystem:
         self.color_resolution = (3840, 2160) if use_4k_color else (1920, 1080)
         self.color_fps = color_fps if color_fps is not None else (30 if not sync_color_fps_to_depth else self.depth_fps)
 
-        self.xml_config = None
         self.config = self.load_config()
         self.context = self.load_context() if porb else None
         self.termination_event = Event()
+        self.sync_termination_event = Event()
+        self.nas_termination_event = Event()
 
         # Initialize status variables
         self.is_recording = mp.Value('b', False)
         self.start_time = mp.Value('d', 0.0)
         self.frame_counts = [mp.Value('i', 0) for _ in range(num_cameras)]
+        self.sync_data_available = Event()
+        self.nas_data_available = Event() if nas_root is not None and create_shm else None
 
         # Initialize shared memory buffers
         self.num_mem_slots = num_mem_slots
@@ -1236,21 +1216,12 @@ class CaptureSystem:
                 idx2ts_list=self.idx2ts_lists[i],
                 slot_size=slot_size_mb * 1024 * 1024,
                 frame_count=self.frame_counts[i],
-            ) if create_shm else
-            None
-            for i in range(num_cameras)
-        ]
-        self.imu_buffers = [
-            SharedRingBuffer(
-                name=f"cam_{i}_imu_buffer",
-                num_slots=5_000,  # more slots because 100Hz is fast
-                slot_size=64,  # ~few bytes per IMU frame
+                timestamps_available=self.sync_data_available,
             ) if create_shm else
             None
             for i in range(num_cameras)
         ]
         self.consumers = []
-        self.imu_consumers = []
         self.producers = []
         self.sync_process: Optional[SyncProcess] = None
         self.monitor_process = None
@@ -1266,6 +1237,7 @@ class CaptureSystem:
                 SharedRingBufferNas(
                     name=f"nas_buffer_{i}",
                     delimiter=';',
+                    data_available=self.nas_data_available,
                 ) if create_shm else
                 None
                 for i in range(num_cameras)
@@ -1309,7 +1281,7 @@ class CaptureSystem:
                 experiment_name=self.experiment_name,
                 cam_names=[c.cam_name for c in self.consumers],
                 store_using_h5=self.store_using_h5,
-                termination_event=self.termination_event,
+                termination_event=self.nas_termination_event,
             )
         self.nas_uploader.start()
 
@@ -1319,10 +1291,8 @@ class CaptureSystem:
             sync_list=self.sync_process.cluster_sl,
             sync_list_head=self.sync_process.cluster_write_pos,
             video_fpath=self.fs.get_root() / 'monitor.mp4',
-            is_recording=self.is_recording,
-            start_time=self.start_time,
-            frame_counts=self.frame_counts,
-            termination_event=self.termination_event
+            termination_event=self.termination_event,
+            fps=self.color_fps,
         )
         self.monitor_process.start()
 
@@ -1337,11 +1307,13 @@ class CaptureSystem:
                 curr_device_cnt = device_list.get_count()
                 if curr_device_cnt == 0:
                     log(f'[{self.__class__.__name__}::__setup__] No device connected', 'critical')
-                    exit(-1)
+                    raise RuntimeError('No camera devices are connected')
                 if curr_device_cnt > self.num_cameras:
                     log(f'[{self.__class__.__name__}::__setup__] Too many devices connected: {curr_device_cnt}',
                         'critical')
-                    exit(-1)
+                    raise RuntimeError(
+                        f'Too many devices connected: {curr_device_cnt} (configured for {self.num_cameras})'
+                    )
 
                 log(f'[{self.__class__.__name__}::start] Setting up {device_list.get_count()} devices...', 'info')
                 total_cameras = device_list.get_count()
@@ -1349,7 +1321,6 @@ class CaptureSystem:
                 pbar = tqdm(range(total_cameras), desc='Connecting devices')
                 self.producers.clear()
                 self.consumers.clear()
-                self.imu_consumers.clear()
                 vs = sorted([v for v in self.config.values()], key=lambda x: int(x['physical_index']))
                 all_serial_numbers_by_phy_index = [v['serial_number'] for v in vs]
                 num_diff = self.num_cameras - self.num_depth_cameras
@@ -1364,14 +1335,12 @@ class CaptureSystem:
                     serial_number = device.get_device_info().get_serial_number()
                     pbar.set_postfix_str(f'{serial_number}')
                     self.video_buffers[i].name = f'cam{self.config[serial_number]["physical_index"]}_video_buffer'
-                    self.imu_buffers[i].name = f'cam{self.config[serial_number]["physical_index"]}_imu_buffer'
                     self.producers.append(
                         CameraProducer(
                             camera_id=self.config[serial_number]['physical_index'],
                             camera_sn=serial_number,
                             config=self.config[serial_number],
                             ring_buffer=self.video_buffers[i],
-                            imu_ring_buffer=self.imu_buffers[i],
                             termination_event=self.termination_event,
                             fs=self.fs,
                             start_barrier=start_barrier,
@@ -1395,30 +1364,20 @@ class CaptureSystem:
                             use_depth=serial_number in depth_serial_numbers,
                         )
                     )
-                    self.imu_consumers.append(
-                        IMUStorageConsumer(
-                            ring_buffer=self.imu_buffers[i],
-                            fs=self.fs,
-                            cam_name=f'{(self.config[serial_number]["physical_index"]):03d} ({serial_number})',
-                            termination_event=self.termination_event,
-                            batch_size=1_0000,
-                            store_frame_format=self.store_frame_format,
-                            save_raw_frames=not self.store_using_h5,
-                            nas_buffer=self.nas_buffers[i] if self.use_nas else None,
-                        )
-                    )
-                for p in self.producers + self.consumers + self.imu_consumers:
+                for p in self.producers + self.consumers:
                     p.start()
                 self.sync_process = SyncProcess(
                     buffers=self.video_buffers,
                     file_path=self.fs.get_root() / 'multi_sync.info',
-                    termination_event=self.termination_event,
+                    termination_event=self.sync_termination_event,
+                    timestamps_available=self.sync_data_available,
                 )
                 self.sync_process.start()
                 log(f'[{self.__class__.__name__}::start] Capture system started', 'info')
             except Exception as e:
                 logging.critical(f"System startup failed: {e}", exc_info=e)
                 self.stop()
+                raise
 
     def stop(self):
         """Stop all processes and clean up resources"""
@@ -1426,28 +1385,33 @@ class CaptureSystem:
             self.is_recording.value = False
             self.termination_event.set()
 
+            if self.monitor_process is not None and self.monitor_process.is_alive():
+                self.monitor_process.join(timeout=5)
+                if self.monitor_process.is_alive():
+                    log(f"[{self.__class__.__name__}::stop] Monitor process did not stop within 5 seconds", 'warning')
+
             # Stop the producers
             time.sleep(0.1)
             for p in self.producers:
                 if p.is_alive():
                     p.join(timeout=5)
+                if p.is_alive():
+                    log(f"[{self.__class__.__name__}::stop] Camera producer did not stop in time: {p.camera_sn}", 'error')
             log(f"[{self.__class__.__name__}::stop] Camera producers stopped", 'debug')
+            self.sync_termination_event.set()
 
-            # Stop the consumers (allowing them to flush)
-            time.sleep(1.0)
+            # Let consumers drain their buffers and flush final batches.
             for c in self.consumers:
-                if c.is_alive() and c.ring_buffer.write_idx.value > c.ring_buffer.read_idx.value:
-                    log(f"[{self.__class__.__name__}::stop] Flushing remaining frames for {c.cam_name}", 'info')
-                    time.sleep(1)
-                elif c.is_alive():
-                    c.join(timeout=5)
-            for c in self.imu_consumers:
-                if c.is_alive() and c.ring_buffer.write_idx.value > c.ring_buffer.read_idx.value:
-                    log(f"[{self.__class__.__name__}::stop] Flushing remaining IMU frames for {c.cam_name}", 'info')
-                    time.sleep(1)
-                elif c.is_alive():
-                    c.join(timeout=5)
+                if c.is_alive():
+                    c.join(timeout=60)
+                if c.is_alive():
+                    log(f"[{self.__class__.__name__}::stop] Consumer did not stop in time: {c.cam_name}", 'error')
+                elif c.exitcode not in (None, 0):
+                    log(f"[{self.__class__.__name__}::stop] Consumer failed: {c.cam_name} (exit code {c.exitcode})", 'error')
             log(f"[{self.__class__.__name__}::stop] Camera consumers stopped", 'debug')
+
+            if self.use_nas and self.nas_uploader is not None:
+                self.nas_termination_event.set()
 
             # Stop the sync process
             if self.sync_process is not None and self.sync_process.is_alive():
@@ -1461,14 +1425,20 @@ class CaptureSystem:
             log(f"[{self.__class__.__name__}::stop] Shared memory buffers closed", 'debug')
 
             # Stop the NAS uploader
-            if self.use_nas:
-                self.nas_uploader.join(60 * 10)  # 10 minutes
-                log(f"[{self.__class__.__name__}::stop] NAS uploader stopped", 'info')
+            if self.use_nas and self.nas_uploader is not None:
+                if self.nas_uploader.is_alive():
+                    self.nas_uploader.join(60 * 10)  # 10 minutes
+                if self.nas_uploader.is_alive():
+                    log(f"[{self.__class__.__name__}::stop] NAS uploader did not stop within 10 minutes", 'error')
+                elif self.nas_uploader.exitcode not in (None, 0):
+                    log(f"[{self.__class__.__name__}::stop] NAS uploader failed (exit code {self.nas_uploader.exitcode})", 'error')
+                else:
+                    log(f"[{self.__class__.__name__}::stop] NAS uploader stopped", 'info')
 
                 # Close NAS buffers
-                time.sleep(0.1)
                 for buf in self.nas_buffers:
-                    buf.close()
+                    if buf is not None:
+                        buf.close()
                 log(f"[{self.__class__.__name__}::stop] NAS buffers closed", 'debug')
 
             time.sleep(0.1)

@@ -1,0 +1,28 @@
+import path from "node:path";
+
+export function getDataRoot(): string | null {
+    const root = process.env.DATA_ROOT?.trim();
+    return root ? path.resolve(root) : null;
+}
+
+export function resolveDataPath(root: string, ...segments: string[]): string | null {
+    if (segments.some(segment =>
+        !segment || segment === "." || segment === ".." ||
+        segment.includes("/") || segment.includes("\\") || segment.includes("\0")
+    )) {
+        return null;
+    }
+
+    const resolvedRoot = path.resolve(root);
+    const resolvedPath = path.resolve(resolvedRoot, ...segments);
+    const relativePath = path.relative(resolvedRoot, resolvedPath);
+    if (
+        !relativePath ||
+        relativePath === ".." ||
+        relativePath.startsWith(`..${path.sep}`) ||
+        path.isAbsolute(relativePath)
+    ) {
+        return null;
+    }
+    return resolvedPath;
+}

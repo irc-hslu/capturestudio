@@ -38,10 +38,13 @@ export default function SyncedTeaserGrid({cards}: { cards?: Card[] | null }) {
     const markFailed = (i: number) =>
         setFailedMap((p) => (p[i] ? p : {...p, [i]: true}));
 
-    const playableIdx = items
-        .map((c, i) => ({i, playable: Boolean(c.teaser) && !failedMap[i]}))
-        .filter((x) => x.playable)
-        .map((x) => x.i);
+    const playableIdx = useMemo(
+        () => items
+            .map((c, i) => ({i, playable: Boolean(c.teaser) && !failedMap[i]}))
+            .filter((x) => x.playable)
+            .map((x) => x.i),
+        [items, failedMap],
+    );
 
     const totalVideos = items.filter((c) => Boolean(c.teaser)).length; // includes those that may fail
     const doneCount =
@@ -137,7 +140,7 @@ export default function SyncedTeaserGrid({cards}: { cards?: Card[] | null }) {
             if (raf) cancelAnimationFrame(raf);
             document.removeEventListener("visibilitychange", handleVis);
         };
-    }, [items, playableIdx.join(","), allReady]);
+    }, [playableIdx, allReady]);
 
     return (
         <>
@@ -170,7 +173,6 @@ export default function SyncedTeaserGrid({cards}: { cards?: Card[] | null }) {
                     const isReady = !!readyMap[i];
                     const isFailed = !!failedMap[i];
 
-                    // @ts-ignore
                     return (
                         <Link
                             key={`${c.frameStart}-${c.totalFrames}-${i}`}

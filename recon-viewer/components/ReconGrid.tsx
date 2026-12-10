@@ -119,7 +119,7 @@ export default function ReconGrid({cards}: { cards: Card[] }) {
             if (raf) cancelAnimationFrame(raf);
             document.removeEventListener("visibilitychange", handleVis);
         };
-    }, [hasVideos.join("|"), allReady]);
+    }, [hasVideos, allReady]);
 
     return (
         <>

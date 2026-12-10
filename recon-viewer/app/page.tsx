@@ -1,9 +1,15 @@
 import fs from "node:fs/promises";
-import path from "node:path";
 import ReconGrid from "../components/ReconGrid";
+import { getDataRoot, resolveDataPath } from "../lib/data-path";
+
+export const dynamic = "force-dynamic";
+export const revalidate = 0;
 
 export default async function Page() {
-    const base = process.env.DATA_ROOT!;
+    const base = getDataRoot();
+    if (!base) {
+        return <main className="p-6 max-w-6xl mx-auto pt-32">DATA_ROOT is not configured.</main>;
+    }
     const sessions = (await fs.readdir(base, {withFileTypes: true}))
         .filter(e => e.isDirectory())
         .map(e => e.name)
@@ -11,7 +17,8 @@ export default async function Page() {
 
     const cards = await Promise.all(
         sessions.map(async (s) => {
-            const reconDir = path.join(base, s, "reconstruction");
+            const reconDir = resolveDataPath(base, s);
+            if (!reconDir) return {session: s, title: s.replaceAll("_", " "), teaser: null};
             try {
                 const files = await fs.readdir(reconDir);
                 const teaser = files.find(
