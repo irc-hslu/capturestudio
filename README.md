@@ -58,7 +58,7 @@ The repository is organized as follows:
 
 ## Capture and Processing
 
-Use the [partner operations runbook](docs/partner-handoff.md) for the current capture, live-monitoring, processing, and reconstruction-viewing workflow. It includes the `capture.submit` entry point and worker setup guidance.
+Use the [partner operations runbook](docs/handoff.md) for the current capture, live-monitoring, processing, and reconstruction-viewing workflow. It includes the `capture.submit` entry point and worker setup guidance.
 
 Key design choices:
 

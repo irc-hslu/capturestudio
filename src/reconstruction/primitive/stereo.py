@@ -874,7 +874,7 @@ class StereoUtils:
     @classmethod
     def estimate_disparity(cls, rect_rgb_ref: Union[torch.Tensor, np.ndarray], rect_rgb_other: Union[torch.Tensor, np.ndarray], model: Literal['raftstereo', 'foundationstereo'] = 'raftstereo', model_checkpoint: Optional[Union[Path, str]] = None, is_first_left: bool = True) -> Union[torch.Tensor, np.ndarray]:
         if model_checkpoint is None:
-            model_checkpoint = 'neptune://85/best' if model == 'raftstereo' else 'vitl'
+            model_checkpoint = 'gpsgaussian/gps-85-best.pth' if model == 'raftstereo' else 'vitl'
         numpy_mode = False
         if isinstance(rect_rgb_ref, np.ndarray):
             numpy_mode = True
@@ -900,7 +900,7 @@ if __name__ == "__main__":
     from reconstruction.primitive.splat import GSImage
 
     disparity_estimator_model_ = 'foundationstereo'  # 'raftstereo' or 'foundationstereo'
-    gs_regressor_checkpoint_ = 'neptune://154/best'  # 'gpsgaussian/gps_21_stage2_final.pth' or 'neptune://85/best'
+    gs_regressor_checkpoint_ = 'gpsgaussian/gps-154-best.pth'  # 'gpsgaussian/gps_21_stage2_final.pth' or 'gpsgaussian/gps-85-best.pth'
     data_src_ = 'session'  # 'session' or 'thuman'
 
     if data_src_ == 'session':

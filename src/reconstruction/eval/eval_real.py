@@ -15,7 +15,7 @@ SESSION_NAME = 'Philipp_1_Perf_6'
 CALIBRATION_SESSION_NAME = 'Philipp_1_Calib_1'
 CAMERAS = [4, 5, 7, 8, 9]
 IMAGE_SIZE_HW = (1024, 1024)
-GPS_CHECKPOINT = 'neptune://154/best'
+GPS_CHECKPOINT = 'gpsgaussian/gps-154-best.pth'
 # FRAME_RANGE = [1200, 1500]
 FRAME_RANGE = [400, 700]
 # ---------------------------------------------------------------------------

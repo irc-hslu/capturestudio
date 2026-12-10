@@ -1284,9 +1284,6 @@ def log(message: str, level: str = 'debug', logger: Optional[Logger] = None, **k
 
 if __name__ == '__main__':
     print(get_global_env())
-    print(env_get('neptune'))
-    print(env_get('neptune.api_key'))
-    print(env_get('neptune.project'))
 
     print(PathUtils.project_path(), os.path.exists(PathUtils.project_path()))
     print(PathUtils.src_path(), os.path.exists(PathUtils.src_path()))

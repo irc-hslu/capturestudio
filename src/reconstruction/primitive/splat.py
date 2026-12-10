@@ -324,7 +324,7 @@ class GSImage(RGBDImage):
         raise ValueError(f"Unsupported feature for visualization: {feat}. Supported features are: 'normals', 'cov', 'opacity', 'cov+opacity'.")
 
     @classmethod
-    def from_rgbd_image(cls, rgbd_image: RGBDImage, gs_regressor_model: Literal['gps'] = 'gps', gs_regressor_checkpoint: Union[Path, str] = 'neptune://85/best') -> 'GSImage':
+    def from_rgbd_image(cls, rgbd_image: RGBDImage, gs_regressor_model: Literal['gps'] = 'gps', gs_regressor_checkpoint: Union[Path, str] = 'gpsgaussian/gps-85-best.pth') -> 'GSImage':
         """
         Create GSImage from an RGBDImage.
 
@@ -336,8 +336,6 @@ class GSImage(RGBDImage):
             The Gaussian splat regressor model to use. Currently only 'gps' is supported, which uses the GSRegressor network from GPSGaussian model.
         gs_regressor_checkpoint : Union[Path, str]
             Path to the checkpoint file for the Gaussian splat regressor model.
-            If it starts with neptune://, it will be treated as a Neptune run ID and the checkpoint will be downloaded from there. E.g. "neptune://<project_name>/<run_id:int or str>/<neptune_path.ckpt>", or "neptune://<run_idx:int>/best".
-            See `utils.npt.NeptuneUtils` for more details on what is supported.
 
         Returns
         -------
@@ -704,8 +702,6 @@ class GSUtils:
         ----------
         checkpoint_path : Union[Path, str]
             Path to the checkpoint file for the Gaussian splat regressor model.
-            If it starts with neptune://, it will be treated as a Neptune run ID and the checkpoint will be downloaded from there. E.g. "neptune://<project_name>/<run_id:int or str>/<neptune_path.ckpt>", or "neptune://<run_idx:int>/best".
-            See `utils.npt.NeptuneUtils` for more details on what is supported.
         load_raft : bool, optional
             Whether to load the RAFT stereo model for depth estimation. Default is False, which means that sensor depth will be used.
         device : Union[str, torch.device], optional
@@ -721,9 +717,6 @@ class GSUtils:
             return cls.GPS_MODEL_CACHE[cache_key]
 
         # get model checkpoint
-        if isinstance(checkpoint_path, str) and checkpoint_path.startswith('neptune://'):
-            from utils.npt import NeptuneUtils
-            checkpoint_path = NeptuneUtils.decode_checkpoint_path(checkpoint_path, overwrite=False)
         checkpoint_path = Path(checkpoint_path)
         if not checkpoint_path.exists():
             # try inside the checkpoints directory
@@ -788,9 +781,9 @@ if __name__ == '__main__':
         rgbd_r_ = RGBDImage.from_thuman(thuman_root_, model=0, main_cam_idx=0, sub_cam_idx=3)
 
     # create GSImages
-    gs_l_: GSImage = GSImage.from_rgbd_image(rgbd_l_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://154/best')
+    gs_l_: GSImage = GSImage.from_rgbd_image(rgbd_l_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-154-best.pth')
     # gs_l_.save_png(f'{data_src_}_gs_l.png', striped=True)
-    gs_r_: GSImage = GSImage.from_rgbd_image(rgbd_r_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://154/best')
+    gs_r_: GSImage = GSImage.from_rgbd_image(rgbd_r_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-154-best.pth')
     # gs_r_.save_png(f'{data_src_}_gs_r.png')
     # # reproject GSImages to each other
     # with torch.no_grad():
