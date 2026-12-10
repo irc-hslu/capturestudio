@@ -14,3 +14,7 @@ recon-viewer/public/reconstructions/*
 *_thanos.py
 *_simone.py
 Capture Sessions.xls
+config/orbbec/*.json
+.agents/
+__pycache__/
+Log/

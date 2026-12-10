@@ -1,29 +1,15 @@
-import os
-
 import torch
-from torch.utils.cpp_extension import load
 
-from utils.misc import PathUtils, env_get
+from utils.misc import PathUtils, load_torch_extension
 
-# Compile and load the CUDA extension
-if env_get('CC', None) is not None:
-    os.environ["CC"] = env_get('CC')
-if env_get('CXX', None) is not None:
-    os.environ["CXX"] = env_get('CXX')
-if env_get('CUDA_INCLUDE_PATH', None) is not None:
-    extra_include_paths = [env_get('CUDA_INCLUDE_PATH')]
-else:
-    extra_include_paths = []
-# Compile and load the CUDA extension with the new filenames
-bilateral_filter_spatial_cuda = load(
+bilateral_filter_spatial_cuda = load_torch_extension(
     name="bilateral_filter_spatial_cuda",
     sources=[
-        str(PathUtils.torch_extension_path('bilateral_filter') / "bilateral_filter_spatial_cuda.cpp"),
-        str(PathUtils.torch_extension_path('bilateral_filter') / "bilateral_filter_spatial_cuda_kernel.cu"),
+        PathUtils.torch_extension_path('bilateral_filter') / "bilateral_filter_spatial_cuda.cpp",
+        PathUtils.torch_extension_path('bilateral_filter') / "bilateral_filter_spatial_cuda_kernel.cu",
     ],
     extra_cflags=['-O2', '-std=c++17'],
     extra_cuda_cflags=['-O2'],
-    extra_include_paths=extra_include_paths
 )
 
 

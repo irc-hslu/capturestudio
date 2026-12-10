@@ -48,15 +48,24 @@ Please refer to the model card and repository contents there for the available v
 
 The repository is organized as follows:
 
-- `docs/`: Project website (based on aifolio template)
+- `config/`: Camera configurations
+- `docs/`: Project website (based on aifolio template) and the partner runbook
 - `recon-viewer/`: Interactive viewer for reconstructed dynamic point clouds and Gaussian splats
+- `resources/`: Calibration patterns, CUDA extensions, and submodules (e.g. VideoFlow); clone with `--recurse-submodules`
 - `src/`: Main source code for the HSLU CaptureStudio pipeline
 
 ---
 
-## Partner Handoff
+## Capture and Processing
 
 Use the [partner operations runbook](docs/partner-handoff.md) for the current capture, live-monitoring, processing, and reconstruction-viewing workflow. It includes the `capture.submit` entry point and worker setup guidance.
+
+Key design choices:
+
+- **Capture first.** Frames are unpacked into the cache while the cameras record, at the lowest priority, and only while every camera buffer has room. Disable with `--no-live-staging`.
+- **Lossless, overlapped processing.** Every stage reads ahead and writes in background threads while the GPU works. Outputs are bit-identical to the sequential version and about 3.7x faster; PNG compression is kept as is.
+- **Calibration.** The printed board's measured square size is a required input, recorded with each calibration capture, since it sets the scale. The live preview shows the detected board corners and view coverage per camera.
+- **VideoFlow comes from the submodule.** The `videoflow` package on PyPI is unrelated and must not be installed.
 
 ---
 

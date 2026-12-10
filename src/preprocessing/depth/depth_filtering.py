@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Optional, Literal, Union
+from typing import Literal, Optional, Tuple, Union
 
 import numpy as np
 import torch
@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import torchvision
 from tqdm import tqdm
 
-from utils.misc import MAX_DEPTH_IN_MASK_MM, log, PathUtils, MIN_DEPTH, MAX_DEPTH, get_depth_filterer
+from utils.misc import MAX_DEPTH_IN_MASK_MM, log, PathUtils, MIN_DEPTH, MAX_DEPTH, get_depth_filterer, BackgroundWriter, prefetch
 
 
 class CannyEdgeErosion:
@@ -243,62 +243,54 @@ def generate_filtered_depth_maps(depth_dir: str, color_dir: str, mask_dir: str, 
     depth_filterer = get_depth_filterer(filter_type)
     depth_filterer.reset()
 
-    log(f'Filtering depth maps from dir {depth_dir} with type: {filter_type}', 'info')
-    for i in tqdm(range(start_offset, start_offset + total_frames), total=total_frames, desc=f'Filtering depth maps', disable=celery_app is not None):
-        depth_file = depth_files[i]
+    frames = []
+    for i, depth_file in enumerate(depth_files):
         if 'depth_aligned' not in str(depth_file) and Path(str(depth_file).replace('depth', 'depth_aligned')).exists():
             depth_file = Path(str(depth_file).replace('depth', 'depth_aligned'))
         out_file = out_dir / f'{depth_file.stem}.{depth_format}'
-        if out_file.exists() and depth_format == 'png' and PathUtils.verify_file(out_file) and not force:
-            continue
+        if not (out_file.exists() and depth_format == 'png' and PathUtils.verify_file(out_file) and not force):
+            frames.append((i, depth_file, out_file))
 
+    def load_frame(frame: Tuple[int, Path, Path]) -> Tuple[torch.Tensor, np.ndarray, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        i, depth_file, _ = frame
         color_file = color_files[i]
         try:
-            img_torch = torchvision.io.decode_image(str(color_file)).float().div_(255.0).cuda()
+            img = torchvision.io.decode_image(str(color_file)).float().div_(255.0)  # (3, H, W)
         except RuntimeError as e:
             log(f'\t[{color_file.parent.parent.name}/{color_file.parent.name}/{color_file.name}] {str(e)}', 'error')
-            img_torch = torchvision.io.decode_image(str(color_files[max(0, i - 1)])).float().div_(255.0).cuda()
+            img = torchvision.io.decode_image(str(color_files[max(0, i - 1)])).float().div_(255.0)  # (3, H, W)
+        depth = PathUtils.read_file(depth_file, png_type='depth')
+        depth = np.where((depth > MIN_DEPTH) & (depth < MAX_DEPTH), depth, 0)  # (H, W)
         try:
-            # Load depth map and guide image/mask
-            depth = PathUtils.read_file(depth_file, png_type='depth')
-        except (RuntimeError, ValueError) as e:
-            raise e
-
-        depth = np.where((depth > MIN_DEPTH) & (depth < MAX_DEPTH), depth, 0)
-        depth_torch = torch.from_numpy(depth).unsqueeze(0).float().cuda()
-        try:
-            segmentation_file = mask_dir / f'{color_file.stem}.jpg'
-            if segmentation_file is not None:
-                mask_torch = (torchvision.io.decode_image(str(segmentation_file), mode=torchvision.io.ImageReadMode.GRAY).float().div_(255.0) > 0.5).float().cuda()
-            else:
-                mask_torch = torch.ones_like(depth_torch)
+            mask = (torchvision.io.decode_image(str(mask_dir / f'{color_file.stem}.jpg'), mode=torchvision.io.ImageReadMode.GRAY).float().div_(255.0) > 0.5).float()  # (1, H, W)
         except RuntimeError as e:
             log(f'\t[{color_file.parent.parent.name}/{color_file.parent.name}/{color_file.name}] {str(e)}', 'error')
-            mask_torch = torch.ones_like(depth_torch)
+            mask = None
+        flow = None
         if 'temporal' in filter_type:
-            # load optical flow
             flow_bwd_file = flow_dir / f'{color_file.stem}.png'
             assert i == 0 or flow_bwd_file.exists(), f"Flow file {flow_bwd_file} does not exist. Please generate optical flow first."
-            flow = None
             try:
-                flow_bwd_torch = PathUtils.read_file(flow_bwd_file, png_type='flow').cuda()[None]
-                flow = flow_bwd_torch
+                flow = PathUtils.read_file(flow_bwd_file, png_type='flow')  # (2, H, W)
             except (RuntimeError, ValueError) as e:
                 log(f'\t\t[{flow_bwd_file.parent.parent.name}/{flow_bwd_file.parent.name}/{flow_bwd_file.name}] {str(e)}', 'error')
-        else:
-            flow = None
+        return img, depth, mask, flow
 
-        # Apply filtering (bilateral temporal or spatiotemporal)
-        depth_filtered_torch = depth_filterer.process(
-            depth_torch[None],
-            img_torch[None],
-            mask_torch[None],
-            flows=flow
-        )[0]
-        depth_filtered = depth_filtered_torch.detach().squeeze().cpu().numpy().astype(np.uint16)
-        if depth_filtered.max().item() < 1.0:
-            log(f'Depth is empty {out_file}', 'warning')
-        # Save the filtered depth map
-        PathUtils.write_file(out_file, depth_filtered, png_type='depth')
+    log(f'Filtering depth maps from dir {depth_dir} with type: {filter_type}', 'info')
+    with BackgroundWriter() as writer:
+        for (i, depth_file, out_file), (img, depth, mask, flow) in tqdm(zip(frames, prefetch(load_frame, frames)), total=len(frames), desc='Filtering depth maps', disable=celery_app is not None):
+            img_torch = img.cuda()
+            depth_torch = torch.from_numpy(depth).unsqueeze(0).float().cuda()  # (1, H, W)
+            mask_torch = mask.cuda() if mask is not None else torch.ones_like(depth_torch)
+            depth_filtered_torch = depth_filterer.process(
+                depth_torch[None],
+                img_torch[None],
+                mask_torch[None],
+                flows=flow.cuda()[None] if flow is not None else None
+            )[0]
+            depth_filtered = depth_filtered_torch.detach().squeeze().cpu().numpy().astype(np.uint16)  # (H, W)
+            if depth_filtered.max().item() < 1.0:
+                log(f'Depth is empty {out_file}', 'warning')
+            writer.write(out_file, depth_filtered, png_type='depth', fsync=False)
 
     return True

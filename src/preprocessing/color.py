@@ -1,5 +1,4 @@
 import json
-import shutil
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, Optional, List, Dict, Union, Tuple
@@ -14,7 +13,7 @@ from torchvision.ops import nms
 from tqdm import tqdm
 
 from utils.flow import FlowUtils
-from utils.misc import log, PathUtils, get_segmentor, get_detector, get_of_estimator
+from utils.misc import log, PathUtils, get_segmentor, get_detector, get_of_estimator, BackgroundWriter, prefetch
 
 
 class SAM3ChunkedSegmentor(object):
@@ -233,7 +232,7 @@ class SAM3ChunkedSegmentor(object):
     def _run_one_object(
             self,
             inference,
-            images,
+            state,
             start: int,
             end: int,
             prompt: Dict[str, Union[list, float, str, int]],
@@ -244,13 +243,6 @@ class SAM3ChunkedSegmentor(object):
         local_prompt_frame = prompt_frame - start
 
         assert start <= prompt_frame <= end
-
-        state = inference.init_state(
-            images,
-            offload_video_to_cpu=True,
-            offload_state_to_cpu=True,
-            async_loading_frames=False,
-        )
 
         H, W = int(state['orig_height']), int(state['orig_width'])
         box = self._box_xywh(prompt, W, H)
@@ -266,7 +258,24 @@ class SAM3ChunkedSegmentor(object):
             box_labels=[True],
         )
 
-        sid = int(out0['out_obj_ids'][0])
+        bx, by, bw, bh = box
+        px1, py1, px2, py2 = int(bx * W), int(by * H), int((bx + bw) * W), int((by + bh) * H)
+        box_mask = np.zeros((H, W), dtype=bool)
+        box_mask[py1:py2, px1:px2] = True
+
+        sid = None
+        best_iou = -1.0
+        for rid, mask in zip(out0['out_obj_ids'], out0['out_binary_masks']):
+            m_bin = np.asarray(mask) > 0.5
+            inter = int((m_bin & box_mask).sum())
+            union = int((m_bin | box_mask).sum())
+            iou = inter / max(1, union)
+            if iou > best_iou:
+                best_iou = iou
+                sid = int(rid)
+
+        if sid is None and len(out0['out_obj_ids']) > 0:
+            sid = int(out0['out_obj_ids'][0])
         out = {}
 
         for rid, mask in zip(out0['out_obj_ids'], out0['out_binary_masks']):
@@ -287,7 +296,7 @@ class SAM3ChunkedSegmentor(object):
                     if int(rid) == sid:
                         self._put(out, f, obj_id, mask)
 
-        del state
+        inference.reset_state(state)
         return out
 
     def _run_chunk(
@@ -303,13 +312,23 @@ class SAM3ChunkedSegmentor(object):
         if not prompts:
             return {}
 
-        images = self._imgs(start, end)
         segmentor = get_segmentor(which='sam3')
         inference = segmentor.model if hasattr(segmentor, 'model') else segmentor
+        state = inference.init_state(
+            self._imgs(start, end),
+            offload_video_to_cpu=True,
+            offload_state_to_cpu=True,
+            async_loading_frames=False,
+        )
 
         out = {}
         for p in prompts:
-            self._merge(out, self._run_one_object(inference, images, start, end, p, direction))
+            self._merge(out, self._run_one_object(inference, state, start, end, p, direction))
+
+        del state
+        import gc
+        gc.collect()
+        torch.cuda.empty_cache()
 
         n = sum(bool(v) for v in out.values())
         self._dbg(f"chunk [{start}, {end}] dir={direction} prompts={len(prompts)} nonempty_frames={n}")
@@ -620,7 +639,10 @@ class SAM3ChunkedSegmentor(object):
                 if write_blank_for_missing:
                     PathUtils.write_file(out_path, blank)
             else:
-                PathUtils.write_file(out_path, (union * 255).astype(np.uint8))
+                u8 = (union * 255).astype(np.uint8)
+                kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+                u8 = cv2.morphologyEx(u8, cv2.MORPH_CLOSE, kernel)
+                PathUtils.write_file(out_path, u8)
 
     def run(
             self,
@@ -847,7 +869,14 @@ class ColorProcessor(object):
                     )
                     continue
 
-                item['object_id'] = int(object_id)
+                if 'bbox' not in item or not item['bbox']:
+                    log(
+                        f"[ColorProcessor] skipping prompt without bbox ({item.get('class_name', 'unknown')}): "
+                        f"{detection_path.name}",
+                        'debug',
+                    )
+                    continue
+
                 item['object_id'] = int(object_id)
                 item['frame_idx'] = int(local_frame_idx)
                 detections_rel.setdefault(int(local_frame_idx), []).append(item)
@@ -874,7 +903,7 @@ class ColorProcessor(object):
                         for item in items
                     ]),
                     [item['class_name'] for item in items],
-                    ['red', 'green', 'blue', 'yellow', 'purple', 'brown', 'magenta', 'cyan'][:len(items)],
+                    [('red', 'green', 'blue', 'yellow', 'purple', 'brown', 'magenta', 'cyan')[i % 8] for i in range(len(items))],
                 ),
                 str(out_path)
             )
@@ -1046,13 +1075,13 @@ class ColorProcessor(object):
             scores = out.get("scores", [])
 
             if isinstance(boxes, torch.Tensor):
-                boxes = boxes.detach().cpu().numpy()
+                boxes = boxes.detach().float().cpu().numpy()
             else:
                 boxes = np.asarray(boxes) if len(boxes) else np.zeros((0, 4), dtype=np.float32)
             boxes = np.asarray(boxes, dtype=np.float32).reshape(-1, 4)
 
             if isinstance(scores, torch.Tensor):
-                scores = scores.detach().cpu().numpy().astype(np.float32)
+                scores = scores.detach().float().cpu().numpy().astype(np.float32)
             else:
                 scores = np.asarray(scores, dtype=np.float32) if len(scores) else np.zeros((0,), dtype=np.float32)
             scores = np.asarray(scores, dtype=np.float32).reshape(-1, )
@@ -1183,88 +1212,65 @@ class ColorProcessor(object):
         else:
             paths_iterator = of_bwd_file_paths
 
-        for idx, out_path in tqdm(
-                enumerate(paths_iterator),
-                total=max(0, self.total_frames - 1),
-                desc=f'Generating optical flows for "{self.color_dir.parent.name}/{self.color_dir.name}"',
-                disable=False,
-        ):
-            if isinstance(out_path, Path):
-                if out_path.exists() and PathUtils.verify_file(out_path):
-                    continue
-            elif all(p.exists() and PathUtils.verify_file(p) for p in out_path):
-                continue
+        def is_done(out_path: Union[Path, Tuple[Path, Path]]) -> bool:
+            out_paths = [out_path] if isinstance(out_path, Path) else out_path
+            return all(p.exists() and PathUtils.verify_file(p) for p in out_paths)
 
+        def to_tensor(img_raw: Optional[np.ndarray], path: Path) -> torch.Tensor:
+            if img_raw is None:
+                raise FileNotFoundError(f"Could not read frame: {path}")
+            img = torch.from_numpy(cv2.cvtColor(img_raw, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float()  # (3, H, W)
+            return rotate_tensor_img(img, self._rotate) if self._rotate else img
+
+        def load_triplet(idx: int) -> torch.Tensor:
             prev_path = self._color_files[max(0, idx)]
             ref_path = self._color_files[idx + 1]
             next_path = self._color_files[min(self.total_frames - 1, idx + 2)]
-
-            prev_img_raw = cv2.imread(str(prev_path))
-            ref_img_raw = cv2.imread(str(ref_path))
             next_img_raw = cv2.imread(str(next_path))
-
-            if prev_img_raw is None:
-                raise FileNotFoundError(f"Could not read frame: {prev_path}")
-            if ref_img_raw is None:
-                raise FileNotFoundError(f"Could not read frame: {ref_path}")
             if next_img_raw is None:
                 log(f'Failed to read next image: {next_path.parent.name}/{next_path.name}. Replacing it with reference image.', 'warning')
-                shutil.copy(ref_path, next_path)
+                PathUtils.write_file(next_path, ref_path.read_bytes(), fsync=False)
                 next_img_raw = cv2.imread(str(next_path))
-                if next_img_raw is None:
-                    raise FileNotFoundError(f"Could not read replacement frame: {next_path}")
+            return torch.stack([to_tensor(cv2.imread(str(prev_path)), prev_path), to_tensor(cv2.imread(str(ref_path)), ref_path), to_tensor(next_img_raw, next_path)], dim=0)  # (3, 3, H, W)
 
-            prev_img = torch.from_numpy(cv2.cvtColor(prev_img_raw, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float()
-            ref_img = torch.from_numpy(cv2.cvtColor(ref_img_raw, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float()
-            next_img = torch.from_numpy(cv2.cvtColor(next_img_raw, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float()
-
-            if self._rotate:
-                prev_img = rotate_tensor_img(prev_img, self._rotate)
-                ref_img = rotate_tensor_img(ref_img, self._rotate)
-                next_img = rotate_tensor_img(next_img, self._rotate)
-
-            input_imgs = torch.stack([prev_img, ref_img, next_img], dim=0)[None].cuda()
-            original_size = (ref_img.shape[-2], ref_img.shape[-1])
-
-            input_imgs = F.interpolate(
-                input_imgs.view(-1, 3, original_size[0], original_size[1]),
-                scale_factor=0.25,
-                mode='bilinear',
-                align_corners=False,
-            ).view(-1, 3, 3, original_size[0] // 4, original_size[1] // 4)
-
-            if input_padder is None:
-                input_padder = of_estimator_padder(input_imgs.shape, mode='sintel')
-
-            input_imgs = input_padder.pad(input_imgs)
-
-            with torch.no_grad():
-                flow_pred, _ = of_estimator(input_imgs, {})
-
-            flow_pred = input_padder.unpad(flow_pred[0]).cpu()
-
+        def finish(flow_pred: torch.Tensor, original_size: Tuple[int, int], out_path: Union[Path, Tuple[Path, Path]]) -> None:
             H_orig, W_orig = original_size
             H_net, W_net = flow_pred.shape[-2:]
-
-            flow_pred = F.interpolate(
-                flow_pred,
-                size=(H_orig, W_orig),
-                mode='bilinear',
-                align_corners=False,
-            )
-
+            flow_pred = F.interpolate(flow_pred, size=(H_orig, W_orig), mode='bilinear', align_corners=False)  # (2, 2, H, W)
             flow_pred[..., 0, :, :] *= W_orig / W_net
             flow_pred[..., 1, :, :] *= H_orig / H_net
-
-            flow_fwd = FlowUtils.rotate_flow(flow_pred[0, :, :], self._rotate, inverse=True)
-            flow_bwd = FlowUtils.rotate_flow(flow_pred[1, :, :], self._rotate, inverse=True)
-
             if 'fwd' in which:
-                PathUtils.write_file(out_path[0] if isinstance(out_path, tuple) else out_path, flow_fwd, png_type='flow')
+                flow_fwd = FlowUtils.rotate_flow(flow_pred[0, :, :], self._rotate, inverse=True)
+                PathUtils.write_file(out_path[0] if isinstance(out_path, tuple) else out_path, flow_fwd, png_type='flow', fsync=False)
             if 'bwd' in which:
-                PathUtils.write_file(out_path[1] if isinstance(out_path, tuple) else out_path, flow_bwd, png_type='flow')
+                flow_bwd = FlowUtils.rotate_flow(flow_pred[1, :, :], self._rotate, inverse=True)
+                PathUtils.write_file(out_path[1] if isinstance(out_path, tuple) else out_path, flow_bwd, png_type='flow', fsync=False)
 
-            del input_imgs, flow_fwd, flow_bwd, flow_pred
+        todo = [(idx, out_path) for idx, out_path in enumerate(paths_iterator) if not is_done(out_path)]
+        triplets = prefetch(load_triplet, [idx for idx, _ in todo])
+        with BackgroundWriter(num_workers=6, max_pending=12) as writer:
+            for (idx, out_path), imgs in tqdm(
+                    zip(todo, triplets),
+                    total=len(todo),
+                    desc=f'Generating optical flows for "{self.color_dir.parent.name}/{self.color_dir.name}"',
+                    disable=False,
+            ):
+                original_size = (imgs.shape[-2], imgs.shape[-1])
+                input_imgs = F.interpolate(
+                    imgs[None].cuda().view(-1, 3, original_size[0], original_size[1]),
+                    scale_factor=0.25,
+                    mode='bilinear',
+                    align_corners=False,
+                ).view(-1, 3, 3, original_size[0] // 4, original_size[1] // 4)  # (1, 3, 3, H/4, W/4)
+
+                if input_padder is None:
+                    input_padder = of_estimator_padder(input_imgs.shape, mode='sintel')
+                input_imgs = input_padder.pad(input_imgs)
+
+                with torch.no_grad():
+                    flow_pred, _ = of_estimator(input_imgs, {})
+                writer.submit(finish, input_padder.unpad(flow_pred[0]).cpu(), original_size, out_path)  # (2, 2, h, w)
+                del input_imgs, flow_pred
 
         torch.cuda.empty_cache()
         import gc
@@ -1273,6 +1279,46 @@ class ColorProcessor(object):
 
     def estimate_flow(self, which: Literal['fwd', 'bwd', 'fwd+bwd'] = 'bwd') -> bool:
         return self._estimate_flow(which=which)
+
+
+def detect(
+        image_path: Union[str, Path],
+        rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
+        unrotate_output: bool = True,
+        detect_classes: Sequence[str] = ('person', 'guitar', 'guitar band', 'drums', 'chair'),
+        detect_threshold: float = 0.5,
+) -> List[Dict[str, Union[list, float, str, int]]]:
+    """
+    Detect the prompt objects (performers, instruments, ...) in a single frame. Their boxes seed the segmentation of a
+    camera's video.
+
+    Parameters
+    ----------
+    image_path : Union[str, Path]
+        The frame, inside a camera's color folder.
+    rotate : Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']], optional
+        Rotation that brings the frame upright before detecting.
+    unrotate_output : bool, optional
+        Whether to map the boxes back to the original, unrotated frame.
+    detect_classes : Sequence[str], optional
+        Text prompts of the objects to detect.
+    detect_threshold : float, optional
+        Minimum detection score.
+
+    Returns
+    -------
+    List[Dict[str, Union[list, float, str, int]]]
+        One entry per detection, with its class name, score and normalized box.
+    """
+    image_path = Path(image_path)
+    cp = ColorProcessor(
+        cam_color_dir=image_path.parent,
+        rotate=rotate,
+        unrotate_output=unrotate_output,
+        detect_classes=detect_classes,
+        detect_threshold=detect_threshold,
+    )
+    return cp._detect_single_image(image_path)
 
 
 if __name__ == '__main__':

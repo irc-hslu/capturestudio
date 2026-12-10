@@ -47,9 +47,9 @@ dependencies = [
     "transformers",
     "trimesh",
     "ultralytics",
-    "videoflow",
     "viser",
     "xxhash",
+    "yacs",
     "einops>=0.8.2",
     "pycocotools>=2.0.11",
     "redis>=8.0.1",
@@ -72,6 +72,11 @@ dependencies = [
 environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
+
+[tool.uv.extra-build-dependencies]
+diff-gauss = ["torch"]
+cc-torch = ["torch"]
+torch-generic-nms = ["torch"]
 
 [tool.uv.sources]
 torch = [

@@ -9,11 +9,12 @@ import subprocess
 import time
 from bisect import bisect_right
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from multiprocessing import Process, Event
 from multiprocessing.shared_memory import ShareableList
 from pathlib import Path
-from typing import Iterable, Union, List, Optional, Tuple
+from typing import Callable, Iterable, Union, List, Optional, Tuple
 
 import cv2
 import h5py
@@ -43,6 +44,19 @@ FRAME_META_SIZE = struct.calcsize(FRAME_META_FORMAT)
 
 
 def _as_byte_view(data: object) -> memoryview:
+    """
+    Zero-copy byte view of an SDK frame buffer, so it can be written straight into shared memory.
+
+    Parameters
+    ----------
+    data : object
+        Anything exposing the buffer protocol, or a ``tobytes()`` method as a fallback.
+
+    Returns
+    -------
+    memoryview
+        A C-contiguous view with one-byte items.
+    """
     try:
         view = memoryview(data)
     except TypeError:
@@ -58,6 +72,35 @@ def _as_byte_view(data: object) -> memoryview:
     return view
 
 
+def _unlink_stale_shm(name: str):
+    stale = mp.shared_memory.SharedMemory(name=name)
+    stale.close()
+    stale.unlink()
+    log(f'Removed stale shared memory {name!r} left behind by a capture that did not shut down cleanly', 'warning')
+
+
+def _shareable_list(sequence: list, name: str) -> ShareableList:
+    """
+    Create a named ``ShareableList``, replacing a stale one left behind by a crashed capture.
+
+    Parameters
+    ----------
+    sequence : list
+        Initial content, which also fixes the size of every slot.
+    name : str
+        Shared memory name.
+
+    Returns
+    -------
+    ShareableList
+    """
+    try:
+        return ShareableList(sequence, name=name)
+    except FileExistsError:
+        _unlink_stale_shm(name)
+        return ShareableList(sequence, name=name)
+
+
 class SharedRingBuffer:
     """Single-producer/single-consumer ring buffer using shared memory."""
 
@@ -70,20 +113,10 @@ class SharedRingBuffer:
         self.meta_format = meta_format
         self.meta_size_bytes = meta_size_bytes
         try:
-            self.shm = mp.shared_memory.SharedMemory(
-                name=self.name,
-                create=True,
-                size=self.buffer_size
-            )
+            self.shm = mp.shared_memory.SharedMemory(name=self.name, create=True, size=self.buffer_size)
         except FileExistsError:
-            self.shm = mp.shared_memory.SharedMemory(name=self.name)
-            if self.shm.size != self.buffer_size:
-                existing_size = self.shm.size
-                self.shm.close()
-                raise RuntimeError(
-                    f"Shared-memory buffer {self.name!r} has size {existing_size}, "
-                    f"expected {self.buffer_size}"
-                )
+            _unlink_stale_shm(self.name)
+            self.shm = mp.shared_memory.SharedMemory(name=self.name, create=True, size=self.buffer_size)
 
         if idx2ts_list is not None:
             self.idx2ts_list = idx2ts_list
@@ -321,7 +354,30 @@ class NASUploader(Process):
 
 
 class SyncProcess(Process):
-    def __init__(self, buffers: List[SharedRingBuffer], file_path: Path, termination_event: Event, timestamps_available: Optional[Event] = None):
+    """
+    Groups per-camera timestamps into clusters of frames that were captured together.
+
+    Every complete cluster (one frame from every camera) is appended to ``multi_sync.info`` and published to a shared
+    list that the live monitor reads. Incomplete clusters are written to the file only once a later cluster completes
+    or the capture stops.
+
+    Parameters
+    ----------
+    buffers : List[SharedRingBuffer]
+        Camera ring buffers. Each one must carry an ``idx2ts_list``.
+    file_path : Path
+        Where the binary cluster records are written.
+    termination_event : Event
+        Set by the capture system once all producers have stopped.
+    timestamps_available : Event, optional
+        Set by the producers whenever a new frame lands in any buffer.
+    clusters_available : Event, optional
+        Set by this process whenever a complete cluster is published.
+    tolerance : int, optional
+        Maximum timestamp distance (in camera timestamp units, i.e. ms) between frames of the same cluster.
+    """
+
+    def __init__(self, buffers: List[SharedRingBuffer], file_path: Path, termination_event: Event, timestamps_available: Optional[Event] = None, clusters_available: Optional[Event] = None, tolerance: int = 16):
         assert all(hasattr(buf, 'idx2ts_list') and isinstance(buf.idx2ts_list, ShareableList) for buf in buffers), "All buffers must have an initialized idx2ts_list."
         super().__init__(daemon=True)
 
@@ -330,88 +386,53 @@ class SyncProcess(Process):
         self.write_pos_list = [buf.write_idx for buf in buffers]
         self.termination_event = termination_event
         self.timestamps_available = timestamps_available if timestamps_available is not None else Event()
+        self.clusters_available = clusters_available if clusters_available is not None else Event()
+        self.tolerance = tolerance
         self.file_fpath = file_path
         self._file = None
 
         self.num_cameras = len(self.cam_ids)
         self.cluster_format = '<QQI' + 'IQQ' * self.num_cameras
-        # Record layout: min_ts (Q), max_ts (Q), num_cams (I),
-        # then for each camera: cam_idx (I), ts (Q), write_idx (Q)
-        self.record_size = 8 + 8 + 4 + self.num_cameras * (4 + 8 + 8)
+        self.record_size = struct.calcsize(self.cluster_format)
         self.max_clusters = len(self.idx2ts_lists[0])
 
-        # Pre-allocate a ShareableList of empty bytes for cluster records
-        initial = [b'\x00' * self.record_size] * self.max_clusters
-        self.cluster_sl = ShareableList(initial, name="sync_clusters")
+        self.cluster_sl = _shareable_list([b'\x00' * self.record_size] * self.max_clusters, name="sync_clusters")
         self.cluster_write_pos = mp.Value('I', 0, lock=False)
 
-        # In-memory clusters
-        # Each cluster: {
-        #   "min_ts": int,
-        #   "max_ts": int,
-        #   "members": {cam_id: (ts, write_idx), ...},
-        #   "flushed": bool
-        # }
         self.clusters = []
-        # Keep sorted list of indices of clusters that haven't been flushed yet
         self.unflushed_indices = []
 
     def sig_handler(self, signum, frame):
         if signum in (signal.SIGTERM, signal.SIGINT):
             self.termination_event.set()
 
-    def _flush_cluster(self, idx):
-        """
-        Flush cluster at self.clusters[idx], but first flush any unflushed with index < idx.
-        """
-        # Flush earlier unflushed clusters
-        to_flush = []
-        for u in self.unflushed_indices:
-            if u < idx:
-                to_flush.append(u)
-        for u in to_flush:
+    def _flush_cluster(self, idx: int):
+        for u in [u for u in self.unflushed_indices if u < idx]:
             self._write_cluster(u)
-
-        # Now flush idx itself
         self._write_cluster(idx)
 
     # noinspection PyTypeChecker
-    def _write_cluster(self, idx):
-        """
-        Pack cluster at index idx to binary, write to file and ShareableList,
-        mark flushed, and remove from unflushed_indices.
-        """
+    def _write_cluster(self, idx: int):
         cl = self.clusters[idx]
         members = cl["members"]
-        count = len(members)
-        tup = [cl["min_ts"], cl["max_ts"], count]
+        record = [cl["min_ts"], cl["max_ts"], len(members)]
         for cam in self.cam_ids:
-            if cam in members:
-                ts_i, idx_i = members[cam]
-                tup += [cam, ts_i, idx_i]
-            else:
-                tup += [cam, 0, 0]
-        packed = struct.pack(self.cluster_format, *tup)
+            record += [cam, *members[cam]] if cam in members else [cam, 0, 0]
+        packed = struct.pack(self.cluster_format, *record)
 
-        # write to binary file
         self._file.write(packed)
-        # write to ShareableList
-        pos = self.cluster_write_pos.value
-        if len(cl['members']) == self.num_cameras:
+        if len(members) == self.num_cameras:
+            pos = self.cluster_write_pos.value
             self.cluster_sl[pos % self.max_clusters] = packed
             self.cluster_write_pos.value = pos + 1
+            self.clusters_available.set()
 
         cl["flushed"] = True
-        # remove idx from unflushed_indices
         if idx in self.unflushed_indices:
             self.unflushed_indices.remove(idx)
 
-    def _insert_unflushed(self, idx):
-        """
-        Insert cluster index into unflushed_indices in sorted order by index.
-        """
-        pos = bisect_right(self.unflushed_indices, idx)
-        self.unflushed_indices.insert(pos, idx)
+    def _insert_unflushed(self, idx: int):
+        self.unflushed_indices.insert(bisect_right(self.unflushed_indices, idx), idx)
 
     def _prune_flushed_prefix(self):
         prune_count = 0
@@ -420,6 +441,56 @@ class SyncProcess(Process):
         if prune_count:
             del self.clusters[:prune_count]
             self.unflushed_indices = [idx - prune_count for idx in self.unflushed_indices]
+
+    def _fits(self, cl: dict, ts: int) -> bool:
+        return cl["min_ts"] - self.tolerance <= ts <= cl["max_ts"] + self.tolerance
+
+    @staticmethod
+    def _join(cl: dict, cam_id: int, ts: int, idx: int):
+        cl["members"][cam_id] = (ts, idx)
+        cl["min_ts"] = min(cl["min_ts"], ts)
+        cl["max_ts"] = max(cl["max_ts"], ts)
+
+    def _assign(self, cam_id: int, ts: int, idx: int) -> int:
+        """
+        Put one camera timestamp into a cluster.
+
+        Parameters
+        ----------
+        cam_id : int
+            Index of the camera buffer the timestamp came from.
+        ts : int
+            Color timestamp of the frame.
+        idx : int
+            Write index of the frame inside the camera's ring buffer.
+
+        Returns
+        -------
+        int
+            Index (into ``self.clusters``) of the cluster the timestamp ended up in.
+        """
+        new_cl = {"min_ts": ts, "max_ts": ts, "members": {cam_id: (ts, idx)}, "flushed": False}
+        if not self.clusters or ts > self.clusters[-1]["max_ts"] + self.tolerance:
+            self.clusters.append(new_cl)
+            self._insert_unflushed(len(self.clusters) - 1)
+            return len(self.clusters) - 1
+
+        last_idx = len(self.clusters) - 1
+        if cam_id not in self.clusters[last_idx]['members'] and self._fits(self.clusters[last_idx], ts):
+            self._join(self.clusters[last_idx], cam_id, ts, idx)
+            return last_idx
+
+        for back_idx in range(last_idx - 1, -1, -1):
+            cl = self.clusters[back_idx]
+            if cam_id not in cl["members"] and self._fits(cl, ts):
+                self._join(cl, cam_id, ts, idx)
+                return back_idx
+
+        insert_i = bisect_right([cl["min_ts"] for cl in self.clusters], ts)
+        self.clusters.insert(insert_i, new_cl)
+        self.unflushed_indices = [u + 1 if u >= insert_i else u for u in self.unflushed_indices]
+        self._insert_unflushed(insert_i)
+        return insert_i
 
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
@@ -432,145 +503,244 @@ class SyncProcess(Process):
             while True:
                 self.timestamps_available.clear()
                 any_new = False
-                # 1) Read new timestamps and assign to clusters
                 for cam_id, sl in enumerate(self.idx2ts_lists):
                     wp = self.write_pos_list[cam_id].value
                     if wp - processed[cam_id] > len(sl):
-                        skipped = wp - processed[cam_id] - len(sl)
-                        log(
-                            f"Sync timestamp backlog exceeded capacity for camera {cam_id}; "
-                            f"skipping {skipped} timestamps",
-                            'error',
-                        )
+                        log(f"Sync timestamp backlog exceeded capacity for camera {cam_id}; skipping {wp - processed[cam_id] - len(sl)} timestamps", 'error')
                         processed[cam_id] = wp - len(sl)
                     while processed[cam_id] < wp:
-                        ts = sl[processed[cam_id] % len(sl)]
                         idx = processed[cam_id]
                         processed[cam_id] += 1
                         any_new = True
-
-                        if not self.clusters:
-                            # first cluster
-                            new_cl = {
-                                "min_ts": ts,
-                                "max_ts": ts,
-                                "members": {cam_id: (ts, idx)},
-                                "flushed": False
-                            }
-                            self.clusters.append(new_cl)
-                            self._insert_unflushed(len(self.clusters) - 1)
-                            continue
-
-                        last_idx = len(self.clusters) - 1
-                        last = self.clusters[last_idx]
-
-                        # If ts is far to the right, create a new cluster.
-                        if ts > last["max_ts"] + 16:
-                            # create new cluster
-                            new_cl = {
-                                "min_ts": ts,
-                                "max_ts": ts,
-                                "members": {cam_id: (ts, idx)},
-                                "flushed": False
-                            }
-                            self.clusters.append(new_cl)
-                            self._insert_unflushed(len(self.clusters) - 1)
-                        else:
-                            # Check if ts fits into the last cluster within 16 timestamp units.
-                            if (last["min_ts"] - 16) <= ts <= (last["max_ts"] + 16):
-                                last["members"][cam_id] = (ts, idx)
-                                if ts < last["min_ts"]:
-                                    last["min_ts"] = ts
-                                if ts > last["max_ts"]:
-                                    last["max_ts"] = ts
-                            else:
-                                # Search earlier clusters before creating a left-sorted cluster.
-                                placed = False
-                                for back_idx in range(last_idx - 1, -1, -1):
-                                    cl = self.clusters[back_idx]
-                                    if cam_id in cl["members"]:
-                                        continue
-                                    if (cl["min_ts"] - 16) <= ts <= (cl["max_ts"] + 16):
-                                        cl["members"][cam_id] = (ts, idx)
-                                        if ts < cl["min_ts"]:
-                                            cl["min_ts"] = ts
-                                        if ts > cl["max_ts"]:
-                                            cl["max_ts"] = ts
-                                        placed = True
-                                        break
-                                if not placed:
-                                    # create a left‐sorted new cluster
-                                    new_cl = {
-                                        "min_ts": ts,
-                                        "max_ts": ts,
-                                        "members": {cam_id: (ts, idx)},
-                                        "flushed": False
-                                    }
-                                    # find insertion index by min_ts
-                                    insert_i = 0
-                                    while (insert_i < len(self.clusters) and
-                                           self.clusters[insert_i]["min_ts"] <= ts):
-                                        insert_i += 1
-                                    self.clusters.insert(insert_i, new_cl)
-                                    # Keep existing entries aligned with their clusters.
-                                    for i, u in enumerate(self.unflushed_indices):
-                                        if u >= insert_i:
-                                            self.unflushed_indices[i] = u + 1
-                                    self._insert_unflushed(insert_i)
-
-                        # Flush any cluster completed by this timestamp.
-                        to_check = self.unflushed_indices.copy()
-                        for cl_idx in to_check:
-                            cl = self.clusters[cl_idx]
-                            if len(cl["members"]) == self.num_cameras:
-                                self._flush_cluster(cl_idx)
+                        cl_idx = self._assign(cam_id, sl[idx % len(sl)], idx)
+                        if len(self.clusters[cl_idx]["members"]) == self.num_cameras:
+                            self._flush_cluster(cl_idx)
 
                 self._prune_flushed_prefix()
 
-                # 2) Termination logic: if event set and no new data left, break
-                if self.termination_event.is_set():
-                    caught_up = True
-                    for cam_id in range(self.num_cameras):
-                        if processed[cam_id] < self.write_pos_list[cam_id].value:
-                            caught_up = False
-                            break
-                    if caught_up:
-                        break
+                if self.termination_event.is_set() and all(processed[cam_id] >= self.write_pos_list[cam_id].value for cam_id in self.cam_ids):
+                    break
 
                 if not any_new:
                     self.timestamps_available.wait(timeout=0.1)
         except Exception as e:
-            try:
-                log(f"Sync process failed: {e}", "critical")
-            except NameError:
-                pass
+            log(f"Sync process failed: {e}", "critical")
         finally:
-            # after termination, flush any remaining unflushed clusters
             for cl_idx in list(self.unflushed_indices):
                 self._flush_cluster(cl_idx)
-
-            # close resources
             self._file.close()
             self.cluster_sl.shm.close()
 
 
+def put_label(image: np.ndarray, text: str, origin: Tuple[int, int], color: Tuple[int, int, int], scale: float = 1.0) -> None:
+    """
+    Write a readable label on a busy image: colored text on a filled dark box, which is about three times cheaper to
+    draw than an outlined text.
+
+    Parameters
+    ----------
+    image : np.ndarray
+        The image, of shape (H, W, 3). Drawn on in place.
+    text : str
+        The label.
+    origin : Tuple[int, int]
+        Bottom-left corner of the text.
+    color : Tuple[int, int, int]
+        BGR color of the text.
+    scale : float, optional
+        Font scale.
+    """
+    (text_w, text_h), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
+    x, y = origin
+    cv2.rectangle(image, (x - 6, y - text_h - 8), (x + text_w + 6, y + baseline), (0, 0, 0), -1)
+    cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
+
+
+class LiveBoardDetector:
+    """
+    Live ChArUco feedback for calibration captures. The board is detected in one camera at a time on a single
+    background thread, so the preview never waits for it, and every camera is revisited at most every
+    ``min_interval`` seconds. The latest corners of every camera are kept, together with the parts of its view the board
+    has covered so far, which tells the operator where the board still needs to go.
+
+    Parameters
+    ----------
+    calibration_pattern : str
+        Pattern folder in ``resources/calibration_patterns``, e.g. "charuco_6x4_a2". Only its layout matters here: corner
+        detection does not depend on the printed size.
+    num_cams : int
+        Number of cameras.
+    min_interval : float, optional
+        Minimum number of seconds between two detections in the same camera.
+    coverage_grid : tuple, optional
+        Columns and rows of the grid the coverage is counted on.
+    """
+
+    def __init__(self, calibration_pattern: str, num_cams: int, min_interval: float = 0.4, coverage_grid: tuple = (8, 6)):
+        from tasks.calibration import load_charuco_board
+        self.detector = cv2.aruco.CharucoDetector(load_charuco_board(calibration_pattern, square_size_cm=1.0)[0])
+        self.min_interval = min_interval
+        self.coverage_grid = coverage_grid
+        self.corners: List[Optional[np.ndarray]] = [None] * num_cams
+        self.detected_at = [0.0] * num_cams
+        self.coverage = np.zeros((num_cams, coverage_grid[1], coverage_grid[0]), dtype=bool)  # (num_cams, rows, cols)
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='board')
+        self._job = None
+        self._next_cam = 0
+
+    def detect(self, color_jpeg: Optional[bytes]) -> Optional[np.ndarray]:
+        """
+        Detect the board's corners in a full-resolution color frame. Small markers vanish in downscaled frames, so the
+        JPEG is decoded at full resolution, in grayscale.
+
+        Parameters
+        ----------
+        color_jpeg : bytes, optional
+            The camera's JPEG frame.
+
+        Returns
+        -------
+        Optional[np.ndarray]
+            Corner positions normalized to [0, 1], of shape (N, 2), or None if the board is not visible.
+        """
+        if color_jpeg is None:
+            return None
+        gray = cv2.imdecode(np.frombuffer(color_jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)  # (H, W)
+        if gray is None:
+            return None
+        corners, ids, _, _ = self.detector.detectBoard(gray)
+        if ids is None or len(ids) == 0:
+            return None
+        return corners.reshape(-1, 2) / np.array([gray.shape[1], gray.shape[0]], dtype=np.float32)  # (N, 2)
+
+    def update(self, frames: List[Tuple[int, int]], read_color: Callable[[int, int], Optional[bytes]]) -> None:
+        """
+        Collect a finished detection and start the next one, if the detection thread is idle. Never blocks.
+
+        Parameters
+        ----------
+        frames : List[Tuple[int, int]]
+            Camera index and ring-buffer index of the frames just shown.
+        read_color : Callable[[int, int], Optional[bytes]]
+            Reads the JPEG of a camera's frame from its ring buffer.
+        """
+        if self._job is not None:
+            if not self._job.done():
+                return
+            job, self._job = self._job, None
+            try:
+                cam_idx, corners = job.result()
+            except Exception as e:
+                log(f'[{self.__class__.__name__}] Board detection failed: {e}', 'warning')
+                return
+            self.corners[cam_idx] = corners
+            self.detected_at[cam_idx] = time.monotonic()
+            if corners is not None:
+                cols, rows = self.coverage_grid
+                cells = np.clip((corners * np.array([cols, rows])).astype(int), 0, [cols - 1, rows - 1])  # (N, 2)
+                self.coverage[cam_idx, cells[:, 1], cells[:, 0]] = True
+        now = time.monotonic()
+        for _ in range(len(frames)):
+            cam_idx, buffer_idx = frames[self._next_cam % len(frames)]
+            self._next_cam += 1
+            if now - self.detected_at[cam_idx] >= self.min_interval:
+                self._job = self._pool.submit(lambda c=cam_idx, b=buffer_idx: (c, self.detect(read_color(c, b))))
+                return
+
+    def draw(self, image: np.ndarray, slots: np.ndarray, grid_cols: int, tile_size: tuple) -> np.ndarray:
+        """
+        Draw the latest corners of every camera onto its tile, with the corner count and the covered share of its view.
+
+        Parameters
+        ----------
+        image : np.ndarray
+            The preview grid, of shape (rows * tile_h, cols * tile_w, 3). Drawn on in place.
+        slots : np.ndarray
+            Grid slot of every camera.
+        grid_cols : int
+            Number of tile columns.
+        tile_size : tuple
+            Width and height of one tile.
+
+        Returns
+        -------
+        np.ndarray
+            The same image.
+        """
+        tile_w, tile_h = tile_size
+        now = time.monotonic()
+        for cam_idx, corners in enumerate(self.corners):
+            row, col = divmod(int(slots[cam_idx]), grid_cols)
+            x, y = col * tile_w, row * tile_h
+            visible = corners is not None and now - self.detected_at[cam_idx] < 1.0
+            if visible:
+                for u, v in corners:
+                    cv2.circle(image, (int(x + u * tile_w), int(y + v * tile_h)), 5, (0, 255, 255), -1, cv2.LINE_AA)
+            label = f'board: {len(corners)} corners' if visible else 'board: not seen'
+            label += f' | view covered: {self.coverage[cam_idx].mean():.0%}'
+            put_label(image, label, (x + 12, y + 76), (0, 255, 255) if visible else (200, 200, 200))
+        return image
+
+    def close(self) -> None:
+        self._pool.shutdown(wait=False, cancel_futures=True)
+
+
 class MonitorProcess(Process):
-    def __init__(self, buffers: List[SharedRingBuffer], sync_list: ShareableList, sync_list_head: mp.Value, video_fpath: Path, termination_event: Event, fps: int = 30, window_name: str = 'CaptureStudio', fullscreen: bool = False):
+    """
+    Live preview of the latest synchronized frame cluster, also recorded to ``monitor.mp4``.
+
+    The process sleeps until the sync process publishes a complete cluster, so a preview frame is shown as soon as all
+    cameras have delivered. Tiles are rendered in parallel threads: color is decoded straight at preview size (JPEG DCT
+    scaling) and depth is downsampled before it is color-mapped. Every tile shows its camera's live frame rate, and
+    when no complete cluster arrives the preview names the cameras that deliver nothing, e.g. because of a sync cable.
+
+    Parameters
+    ----------
+    buffers : List[SharedRingBuffer]
+        Camera ring buffers, in the same order the sync process uses.
+    sync_list : ShareableList
+        Complete cluster records published by the sync process.
+    sync_list_head : mp.Value
+        Number of cluster records published so far.
+    video_fpath : Path
+        Where the monitor recording is written.
+    termination_event : Event
+        Stops the monitor when set.
+    clusters_available : Event
+        Set by the sync process whenever a new cluster is published.
+    fps : int, optional
+        Frame rate of the monitor recording.
+    color_resolution : tuple, optional
+        Width and height of the captured color frames.
+    physical_indices : List[int], optional
+        Physical index of the camera behind every buffer. Tiles are labelled with it and laid out in its order.
+    calibration_pattern : str, optional
+        For calibration captures, the board's pattern folder in ``resources/calibration_patterns``. The board is then
+        detected live and drawn on every tile, see :class:`LiveBoardDetector`.
+    window_name : str, optional
+        Title of the OpenCV window.
+    fullscreen : bool, optional
+        Whether to open the window in fullscreen mode.
+    """
+
+    def __init__(self, buffers: List[SharedRingBuffer], sync_list: ShareableList, sync_list_head: mp.Value, video_fpath: Path, termination_event: Event, clusters_available: Event, fps: int = 30, color_resolution: tuple = (1920, 1080), physical_indices: Optional[List[int]] = None, calibration_pattern: Optional[str] = None, window_name: str = 'CaptureStudio', fullscreen: bool = False):
         super().__init__(daemon=True)
         self.buffers = buffers
         self.sync_list = sync_list
         self.sync_list_head = sync_list_head
         self.video_fpath = video_fpath
         self.termination_event = termination_event
+        self.clusters_available = clusters_available
         self.fps = fps
+        self.color_resolution = color_resolution
+        self.physical_indices = physical_indices if physical_indices is not None else list(range(1, len(buffers) + 1))
+        self.calibration_pattern = calibration_pattern
         self.window_name = window_name
         self.fullscreen = fullscreen
 
     def sig_handler(self, signum, frame):
-        # stop pipeline
         if signum in [signal.SIGTERM, signal.SIGINT]:
             self.terminate()
-            # Exit the process immediately
             # noinspection PyProtectedMember
             os._exit(0)
 
@@ -582,123 +752,239 @@ class MonitorProcess(Process):
 
     def _create_cv_window(self) -> Tuple[int, int]:
         from screeninfo import get_monitors
-        # 1. Find all monitors and pick the rightmost one
-        monitors = get_monitors()
-        # Each monitor has .x, .y, .width, .height
-        # Compute (x + width) to find the right‐edge; pick the monitor whose right‐edge is largest
-        rightmost = max(monitors, key=lambda m: m.x + m.width)
-        # 2. Extract its geometry
-        x_offset = rightmost.x
-        y_offset = rightmost.y
-        w = rightmost.width
-        h = rightmost.height
-        # 3. Create a window and move it to that monitor’s top‐left
+        rightmost = max(get_monitors(), key=lambda m: m.x + m.width)
         cv2.namedWindow(self.window_name, cv2.WINDOW_NORMAL)
-        cv2.moveWindow(self.window_name, x_offset, y_offset)
+        cv2.moveWindow(self.window_name, rightmost.x, rightmost.y)
         if self.fullscreen:
             cv2.setWindowProperty(self.window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
         else:
-            cv2.resizeWindow(self.window_name, w, h)
-            # cv2.setWindowProperty(self.window_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_NORMAL)
-        # Return canvas size
-        return w, h
+            cv2.resizeWindow(self.window_name, rightmost.width, rightmost.height)
+        return rightmost.width, rightmost.height
+
+    def _camera_rates(self, last_counts: List[int], elapsed: float) -> List[float]:
+        """
+        Frame rate of every camera since the last call, from the write counters of their ring buffers.
+
+        Parameters
+        ----------
+        last_counts : List[int]
+            Write counters at the last call, updated in place.
+        elapsed : float
+            Seconds since the last call.
+
+        Returns
+        -------
+        List[float]
+            Frames per second of every camera.
+        """
+        rates = []
+        for i, buffer in enumerate(self.buffers):
+            count = buffer.write_idx.value
+            rates.append((count - last_counts[i]) / max(elapsed, 1e-6))
+            last_counts[i] = count
+        return rates
+
+    @staticmethod
+    def _draw_status(grid_image: np.ndarray, rates: List[float], physical_indices: List[int], grid_cols: int, tile_size: tuple, synced: bool) -> np.ndarray:
+        """
+        Label every tile with its camera's frame rate, and flag cameras that deliver nothing.
+
+        Parameters
+        ----------
+        grid_image : np.ndarray
+            The preview grid, of shape (rows * tile_h, cols * tile_w, 3).
+        rates : List[float]
+            Frames per second of every camera.
+        physical_indices : List[int]
+            Physical index of every camera.
+        grid_cols : int
+            Number of tile columns.
+        tile_size : tuple
+            Width and height of one tile.
+        synced : bool
+            Whether complete clusters are arriving. If not, the preview is dimmed and the silent cameras are named.
+
+        Returns
+        -------
+        np.ndarray
+            A labelled copy of the grid.
+        """
+        tile_w, tile_h = tile_size
+        image = grid_image.copy() if synced else (grid_image // 3)
+        slots = np.argsort(np.argsort(physical_indices))
+        for cam_idx, rate in enumerate(rates):
+            row, col = divmod(int(slots[cam_idx]), grid_cols)
+            x, y = col * tile_w, row * tile_h
+            silent = rate < 1.0
+            color = (0, 0, 255) if silent else (0, 255, 0)
+            label = f'{physical_indices[cam_idx]}: no frames' if silent else f'{physical_indices[cam_idx]}: {rate:.0f} fps'
+            put_label(image, label, (x + 12, y + 36), color)
+            if silent:
+                cv2.rectangle(image, (x + 2, y + 2), (x + tile_w - 3, y + tile_h - 3), color, 4)
+        if not synced:
+            silent_cams = [str(physical_indices[i]) for i, rate in enumerate(rates) if rate < 1.0]
+            message = f'Waiting for camera(s) {", ".join(silent_cams)}: check sync cables and the primary camera' if silent_cams else 'Cameras deliver frames but they do not match in time'
+            cv2.putText(image, message, (24, image.shape[0] - 30), cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 0, 255), 3, cv2.LINE_AA)
+        return image
+
+    @staticmethod
+    def _jpeg_decode_flag(color_resolution: tuple, tile_size: tuple) -> int:
+        """
+        Pick the strongest JPEG downscale that still covers a preview tile.
+
+        Parameters
+        ----------
+        color_resolution : tuple
+            Width and height of the captured color frames.
+        tile_size : tuple
+            Width and height of one preview tile.
+
+        Returns
+        -------
+        int
+            An ``cv2.IMREAD_*`` flag for ``cv2.imdecode``.
+        """
+        for factor, flag in ((8, cv2.IMREAD_REDUCED_COLOR_8), (4, cv2.IMREAD_REDUCED_COLOR_4), (2, cv2.IMREAD_REDUCED_COLOR_2)):
+            if color_resolution[0] // factor >= tile_size[0] and color_resolution[1] // factor >= tile_size[1]:
+                return flag
+        return cv2.IMREAD_COLOR
+
+    def _read_color(self, cam_idx: int, buffer_idx: int) -> Optional[bytes]:
+        """
+        JPEG bytes of a camera's frame, or None if the ring buffer has already overwritten it.
+
+        Parameters
+        ----------
+        cam_idx : int
+            Index of the camera buffer.
+        buffer_idx : int
+            Write index of the frame inside the camera's ring buffer.
+
+        Returns
+        -------
+        Optional[bytes]
+            The color frame as captured.
+        """
+        data = self.buffers[cam_idx].read_frame_at_index(buffer_idx)[0]
+        if data is None:
+            return None
+        color_data_len = struct.unpack(FRAME_META_FORMAT, data[:FRAME_META_SIZE])[3]
+        return data[FRAME_META_SIZE:FRAME_META_SIZE + color_data_len]
+
+    def _render_tile(self, cam_idx: int, buffer_idx: int, tile_size: tuple, decode_flag: int) -> Optional[np.ndarray]:
+        """
+        Render one camera's preview tile: its color frame with the depth frame overlaid in the bottom-right quarter.
+
+        Parameters
+        ----------
+        cam_idx : int
+            Index of the camera buffer.
+        buffer_idx : int
+            Write index of the frame inside the camera's ring buffer.
+        tile_size : tuple
+            Width and height of the tile.
+        decode_flag : int
+            ``cv2.imdecode`` flag, see :meth:`_jpeg_decode_flag`.
+
+        Returns
+        -------
+        Optional[np.ndarray]
+            The tile, of shape (tile_h, tile_w, 3), or None if the frame is gone or broken.
+        """
+        data = self.buffers[cam_idx].read_frame_at_index(buffer_idx)[0]
+        if data is None:
+            return None
+        _, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack(FRAME_META_FORMAT, data[:FRAME_META_SIZE])
+        color_frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8, count=color_data_len, offset=FRAME_META_SIZE), decode_flag)
+        if color_frame is None:
+            log(f"Monitor received an invalid color frame for camera {cam_idx}", 'warning')
+            return None
+        tile = cv2.resize(color_frame, tile_size, interpolation=cv2.INTER_LINEAR)  # (tile_h, tile_w, 3)
+
+        if depth_data_len > 0 and depth_width > 1 and depth_height > 1:
+            overlay_w, overlay_h = tile_size[0] // 2, tile_size[1] // 2
+            depth = np.frombuffer(data, dtype=np.uint16, count=depth_width * depth_height, offset=FRAME_META_SIZE + color_data_len).reshape((depth_height, depth_width))
+            depth = cv2.resize(depth, (overlay_w, overlay_h), interpolation=cv2.INTER_NEAREST)  # (overlay_h, overlay_w)
+            depth = cv2.convertScaleAbs(np.clip(depth, 200, 5_000) - 200, alpha=255 / (5_000 - 200))
+            tile[-overlay_h:, -overlay_w:] = cv2.applyColorMap(depth, cv2.COLORMAP_JET)
+        return tile
 
     # noinspection PyUnboundLocalVariable
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
         signal.signal(signal.SIGINT, self.sig_handler)
         video_writer = None
+        pool = None
+        board_detector = None
         try:
-            # Calculate grid dimensions (e.g., 3x4 for 12 cameras)
-            grid_rows = 4
-            grid_cols = 3
+            num_cams = len(self.buffers)
+            grid_cols = min(3, num_cams)
+            grid_rows = -(-num_cams // grid_cols)
 
-            # Create a single large window
             window_width, window_height = self._create_cv_window()
+            tile_w, tile_h = window_width // grid_cols, window_height // grid_rows
+            decode_flag = self._jpeg_decode_flag(self.color_resolution, (tile_w, tile_h))
+            pool = ThreadPoolExecutor(max_workers=num_cams, thread_name_prefix='monitor')
+            slots = np.argsort(np.argsort(self.physical_indices))
+            board_detector = LiveBoardDetector(self.calibration_pattern, num_cams) if self.calibration_pattern else None
 
-            # Frame size (adjust as needed)
-            color_frame_width = window_width // grid_cols
-            color_frame_height = window_height // grid_rows
-            depth_frame_width = color_frame_width // 2
-            depth_frame_height = color_frame_height // 2
-
-            # # Font settings for overlays
-            # font = cv2.FONT_HERSHEY_PLAIN
-            # font_scale = 0.45
-            # font_color_green = (0, 255, 0)  # Green
-            # font_color_red = (255, 0, 0)  # Red
-            # font_thickness = 1
-
-            # Create a grid layout
-            grid_image = np.zeros((grid_rows * color_frame_height, grid_cols * color_frame_width, 3), dtype=np.uint8)
-            sync_data_fmt = '<QQI' + 'IQQ' * len(self.buffers)
-            # initialize video writer
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            video_writer = cv2.VideoWriter(str(self.video_fpath), fourcc, float(self.fps), (window_width, window_height))
+            grid_image = np.zeros((grid_rows * tile_h, grid_cols * tile_w, 3), dtype=np.uint8)  # (rows * tile_h, cols * tile_w, 3)
+            sync_data_fmt = '<QQI' + 'IQQ' * num_cams
+            sync_data_size = struct.calcsize(sync_data_fmt)
+            video_writer = cv2.VideoWriter(str(self.video_fpath), cv2.VideoWriter_fourcc(*'mp4v'), float(self.fps), (grid_image.shape[1], grid_image.shape[0]))
             if not video_writer.isOpened():
                 raise RuntimeError(f"Could not open monitor video writer at {self.video_fpath}")
+
             last_cluster_pos = 0
+            last_counts = [b.write_idx.value for b in self.buffers]
+            rates = [0.0] * num_cams
+            last_rates_time = last_shown_time = time.monotonic()
             while not self.termination_event.is_set():
-                # get last available cluster of frames
+                now = time.monotonic()
+                if now - last_rates_time >= 1.0:
+                    rates = self._camera_rates(last_counts, now - last_rates_time)
+                    last_rates_time = now
+                self.clusters_available.clear()
                 cluster_pos = self.sync_list_head.value
                 if cluster_pos <= last_cluster_pos:
-                    time.sleep(0.01)
+                    if now - last_shown_time >= 1.0:
+                        cv2.imshow(self.window_name, self._draw_status(grid_image, rates, self.physical_indices, grid_cols, (tile_w, tile_h), synced=False))
+                        last_shown_time = now
+                        if cv2.waitKey(1) == ord('q'):
+                            break
+                    self.clusters_available.wait(timeout=0.1)
                     continue
-
-                # Get last cluster of frames
-                last_cluster_data_packed = self.sync_list[(cluster_pos - 1) % len(self.sync_list)]
                 last_cluster_pos = cluster_pos
-                sync_data = struct.unpack(sync_data_fmt, last_cluster_data_packed)
-                num_cams = sync_data[2]
-                sync_data = sync_data[3:]
-                # Check if all cameras are present
-                if num_cams != len(self.buffers):
+
+                record = self.sync_list[(cluster_pos - 1) % len(self.sync_list)].ljust(sync_data_size, b'\x00')
+                sync_data = struct.unpack(sync_data_fmt, record)
+                if sync_data[2] != num_cams:
                     continue
+                sync_data = sync_data[3:]
 
-                # Get actual frames
-                for i in range(len(self.buffers)):
-                    cam_idx, _, buffer_idx = sync_data[i * 3:i * 3 + 3]
-                    data = self.buffers[cam_idx].read_frame_at_index(buffer_idx)
-                    if data[0] is None:
-                        continue
+                members = [sync_data[i * 3:i * 3 + 3] for i in range(num_cams)]
+                tiles = pool.map(lambda m: self._render_tile(m[0], m[2], (tile_w, tile_h), decode_flag), members)
+                for (cam_idx, _, _), tile in zip(members, tiles):
+                    if tile is not None:
+                        row, col = divmod(int(slots[cam_idx]), grid_cols)
+                        grid_image[row * tile_h:(row + 1) * tile_h, col * tile_w:(col + 1) * tile_w] = tile
 
-                    # Unpack data
-                    depth_scale, depth_width, depth_height, color_data_len, depth_data_len = struct.unpack(FRAME_META_FORMAT, data[:FRAME_META_SIZE])
-
-                    # get color frame
-                    color_data_bytes = data[FRAME_META_SIZE:FRAME_META_SIZE + color_data_len]
-                    color_frame = cv2.imdecode(np.frombuffer(color_data_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-                    if color_frame is None:
-                        log(f"Monitor received an invalid color frame for camera {cam_idx}", 'warning')
-                        continue
-                    color_frame = cv2.resize(color_frame, (color_frame_width, color_frame_height))
-
-                    # get depth frame
-                    if depth_data_len > 0:
-                        depth_data_bytes = data[FRAME_META_SIZE + color_data_len:FRAME_META_SIZE + color_data_len + depth_data_len]
-                        depth_data = ((np.frombuffer(depth_data_bytes, dtype=np.uint16).reshape((depth_height, depth_width)).astype(np.float32).clip(200, 5_000) - 200) / (5_000 - 200) * 255).astype(np.uint8)
-                        depth_frame = cv2.applyColorMap(depth_data, cv2.COLORMAP_JET)
-                        depth_frame = cv2.resize(depth_frame, (depth_frame_width, depth_frame_height))
-                        overlay_height, overlay_width = depth_frame.shape[:2]
-                        color_frame[-overlay_height:, -overlay_width:, :] = depth_frame[:, :, :3]
-
-                    # Calculate grid position
-                    row = cam_idx // grid_cols
-                    col = cam_idx % grid_cols
-
-                    # Place the frame in the grid
-                    grid_image[row * color_frame_height:(row + 1) * color_frame_height, col * color_frame_width:(col + 1) * color_frame_width, :] = color_frame[:, :, :3]
-
-                # Display the grid
-                cv2.imshow(self.window_name, grid_image)
+                preview = self._draw_status(grid_image, rates, self.physical_indices, grid_cols, (tile_w, tile_h), synced=True)
+                if board_detector is not None:
+                    board_detector.update([(cam_idx, buffer_idx) for cam_idx, _, buffer_idx in members], self._read_color)
+                    board_detector.draw(preview, slots, grid_cols, (tile_w, tile_h))
+                cv2.imshow(self.window_name, preview)
                 video_writer.write(grid_image)
-
-                # Check for key presses (e.g., to quit)
+                last_shown_time = time.monotonic()
                 if cv2.waitKey(1) == ord('q'):
                     break
         except Exception as e:
             log(f"Monitor process failed: {e}", 'critical')
         finally:
+            if pool is not None:
+                pool.shutdown(wait=False)
+            if board_detector is not None:
+                board_detector.close()
             if video_writer is not None:
                 video_writer.release()
             cv2.destroyAllWindows()
@@ -873,7 +1159,6 @@ class CameraProducer(Process):
             d_profile = pipeline.get_stream_profile_list(porb.OBSensorType.DEPTH_SENSOR).get_video_stream_profile(*self.depth_resolution, porb.OBFormat.Y16, self.depth_fps)
             config.enable_stream(d_profile)
             log(f'[{self.__class__.__name__}::_configure_camera] Using depth profile: {d_profile.get_width()}x{d_profile.get_height()}@{d_profile.get_fps()}_{d_profile.get_format()}')
-            config.set_align_mode(porb.OBAlignMode.SW_MODE)
             config.set_depth_scale_require(True)
         config.set_frame_aggregate_output_mode(porb.OBFrameAggregateOutputMode.FULL_FRAME_REQUIRE)
         # get profile metadata
@@ -957,7 +1242,7 @@ class CameraProducer(Process):
                 depth_ts = int(depth_frame.get_timestamp())
             depth_data_len = memoryview(depth_data).nbytes
 
-            frame_meta = struct.pack('<fIIII', depth_scale, depth_width, depth_height, color_data_len, depth_data_len)
+            frame_meta = struct.pack(FRAME_META_FORMAT, depth_scale, depth_width, depth_height, color_data_len, depth_data_len)
             if color_ts == depth_ts == 0:
                 color_ts = depth_ts = self._fallback_ts
                 if color_ts == 0:
@@ -1082,9 +1367,10 @@ class StorageConsumer(Process):
         first_ts, last_ts = min(first_color_ts, first_depth_ts), max(last_color_ts, last_depth_ts)
         filename = f'{first_ts:08d}-{last_ts:08d}.h5'
         path = self.fs.get_root() / self.cam_name / filename
+        tmp_path = path.with_name(f'.{filename}.tmp')
         depth_group_created = False
         depth_group = None
-        with h5py.File(path, 'w') as hf:
+        with h5py.File(tmp_path, 'w') as hf:
             color_group = hf.create_group('color')
             for data, color_timestamp, depth_timestamp in self.batch:
                 # Unpack data
@@ -1104,6 +1390,7 @@ class StorageConsumer(Process):
                     depth_dataset.attrs['scale'] = depth_scale
                     depth_dataset.attrs['width'] = depth_width
                     depth_dataset.attrs['height'] = depth_height
+        os.replace(tmp_path, path)
 
         # inform NAS uploader
         if self.nas_buffer is not None:
@@ -1136,12 +1423,83 @@ class StorageConsumer(Process):
                     self.nas_buffer.write_frame(str(color_path))
 
 
+class LiveStager(Process):
+    """
+    Stage closed h5 batches into the CaptureStudio cache while the cameras are still recording, so that processing can
+    start right after a capture stops. Capture always has priority: the stager runs at the lowest CPU priority and
+    pauses while any camera's ring buffer is filling up. Staging is resumable, so being cut short is harmless and the
+    post-capture download simply finishes whatever is left.
+
+    Parameters
+    ----------
+    capture_root : Path
+        The capture folder, e.g. out/Captures/l12_d12_c12_synced_@10_12_2026_19_12_22.
+    cam_names : List[str]
+        Camera folders staged by this worker, e.g. ["001 (CL8K14100B4)", "004 (CL8K14100LT)"].
+    cache_root : Path
+        The session's CaptureStudio cache folder, e.g. $CAPTURESTUDIO_CACHE/Captures_Local/<capture folder name>.
+    buffers : List[SharedRingBuffer]
+        The camera ring buffers, watched for back-pressure.
+    termination_event : Event
+        Set once storage has written its last batch. The worker then stages what is left and finalizes its cameras.
+    max_buffer_fill : float, optional
+        Fraction of a ring buffer in use above which staging pauses.
+    poll_interval : float, optional
+        Seconds between scans for new batches.
+    """
+
+    def __init__(self, capture_root: Path, cam_names: List[str], cache_root: Path, buffers: List[SharedRingBuffer], termination_event: Event, max_buffer_fill: float = 0.25, poll_interval: float = 0.5):
+        super().__init__(daemon=True)
+        self.capture_root = Path(capture_root)
+        self.cam_names = cam_names
+        self.cache_root = Path(cache_root)
+        self.buffers = buffers
+        self.termination_event = termination_event
+        self.max_buffer_fill = max_buffer_fill
+        self.poll_interval = poll_interval
+
+    def _capture_is_busy(self) -> bool:
+        return any(b.write_idx.value - b.read_idx.value > self.max_buffer_fill * b.num_slots for b in self.buffers)
+
+    def _cam_cache_path(self, cam_name: str) -> Path:
+        return self.cache_root / 'orbbec' / f'cam{int(cam_name.split(" ", 1)[0]):02d}'
+
+    def run(self):
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        os.nice(19)
+        from tasks.download import download_from_nas, stage_h5_batch
+        staged = {cam_name: set() for cam_name in self.cam_names}
+        last_good_jpeg = dict.fromkeys(self.cam_names)
+        try:
+            while True:
+                finishing = self.termination_event.is_set()
+                num_staged = 0
+                for cam_name in self.cam_names:
+                    for h5_path in sorted((self.capture_root / cam_name).glob('*.h5'), key=lambda x: int(x.stem.split('-')[0])):
+                        if h5_path.name in staged[cam_name]:
+                            continue
+                        while not self.termination_event.is_set() and self._capture_is_busy():
+                            self.termination_event.wait(self.poll_interval)
+                        last_good_jpeg[cam_name] = stage_h5_batch(h5_path, self._cam_cache_path(cam_name), last_good_jpeg=last_good_jpeg[cam_name])
+                        staged[cam_name].add(h5_path.name)
+                        num_staged += 1
+                if finishing:
+                    break
+                if num_staged == 0:
+                    self.termination_event.wait(self.poll_interval)
+            for cam_name in self.cam_names:
+                download_from_nas(str(self.capture_root.parent), self.capture_root.name, cam_name, str(self.cache_root), str(self.capture_root.parent))
+        except Exception as e:
+            log(f'[{self.__class__.__name__}::run] Live staging of {self.cam_names} stopped: {e}. The post-capture download will finish it.', 'warning', exc_info=e)
+
+
 class CaptureSystem:
     """Main capture system management class"""
 
     def __init__(self,
                  num_cameras: int = 12,
                  num_depth_cameras: int = 12,
+                 primary_camera: Optional[int] = None,
                  freerun_mode: bool = False,
                  date_fmt: str = "%d_%m_%Y_%H_%M_%S",
                  cam_names: Union[List[str], str] = '__auto__',
@@ -1163,11 +1521,12 @@ class CaptureSystem:
         self.metadata = metadata
         self.config_fpath = PathUtils.config_path() / 'orbbec' / f'c{num_cameras}.json'
         self.config_name = self.config_fpath.stem
+        self.primary_camera = primary_camera
         self.freerun_mode = freerun_mode
         if freerun_mode:
             self.config_name += '_freerun'
         else:
-            self.config_name += f'_synced'
+            self.config_name += '_synced'
         self.experiment_name = experiment_name if experiment_name is not None else \
             f"l{num_cameras}_d{num_depth_cameras}_{self.config_name.lower().strip()}_@{datetime.now(pytz.timezone('Europe/Zurich')).strftime(date_fmt)}"
         self.cam_names = cam_names
@@ -1194,6 +1553,7 @@ class CaptureSystem:
         self.start_time = mp.Value('d', 0.0)
         self.frame_counts = [mp.Value('i', 0) for _ in range(num_cameras)]
         self.sync_data_available = Event()
+        self.clusters_available = Event()
         self.nas_data_available = Event() if nas_root is not None and create_shm else None
 
         # Initialize shared memory buffers
@@ -1201,10 +1561,7 @@ class CaptureSystem:
         self.slot_size_mb = slot_size_mb
 
         self.idx2ts_lists = [
-            ShareableList(
-                [0] * 100_000,
-                name=f"cam_{i}_idx2ts_list",
-            ) if create_shm else
+            _shareable_list([0] * 100_000, name=f"cam_{i}_idx2ts_list") if create_shm else
             [0] * 100_000
             for i in range(num_cameras)
         ]
@@ -1285,14 +1642,26 @@ class CaptureSystem:
             )
         self.nas_uploader.start()
 
-    def start_monitor(self):
+    def start_monitor(self, calibration_pattern: Optional[str] = None):
+        """
+        Open the live preview.
+
+        Parameters
+        ----------
+        calibration_pattern : str, optional
+            For calibration captures, the board's pattern folder, so the preview shows where the board is detected.
+        """
         self.monitor_process = MonitorProcess(
-            buffers=self.video_buffers,
+            buffers=self.video_buffers[:len(self.producers)],
             sync_list=self.sync_process.cluster_sl,
             sync_list_head=self.sync_process.cluster_write_pos,
             video_fpath=self.fs.get_root() / 'monitor.mp4',
             termination_event=self.termination_event,
+            clusters_available=self.clusters_available,
             fps=self.color_fps,
+            color_resolution=self.color_resolution,
+            physical_indices=[int(p.camera_id) for p in self.producers],
+            calibration_pattern=calibration_pattern,
         )
         self.monitor_process.start()
 
@@ -1308,6 +1677,8 @@ class CaptureSystem:
                 if curr_device_cnt == 0:
                     log(f'[{self.__class__.__name__}::__setup__] No device connected', 'critical')
                     raise RuntimeError('No camera devices are connected')
+                if curr_device_cnt < self.num_cameras:
+                    log(f'[{self.__class__.__name__}::start] Only {curr_device_cnt} of {self.num_cameras} configured cameras are connected', 'warning')
                 if curr_device_cnt > self.num_cameras:
                     log(f'[{self.__class__.__name__}::__setup__] Too many devices connected: {curr_device_cnt}',
                         'critical')
@@ -1367,10 +1738,11 @@ class CaptureSystem:
                 for p in self.producers + self.consumers:
                     p.start()
                 self.sync_process = SyncProcess(
-                    buffers=self.video_buffers,
+                    buffers=self.video_buffers[:total_cameras],
                     file_path=self.fs.get_root() / 'multi_sync.info',
                     termination_event=self.sync_termination_event,
                     timestamps_available=self.sync_data_available,
+                    clusters_available=self.clusters_available,
                 )
                 self.sync_process.start()
                 log(f'[{self.__class__.__name__}::start] Capture system started', 'info')
@@ -1400,7 +1772,6 @@ class CaptureSystem:
             log(f"[{self.__class__.__name__}::stop] Camera producers stopped", 'debug')
             self.sync_termination_event.set()
 
-            # Let consumers drain their buffers and flush final batches.
             for c in self.consumers:
                 if c.is_alive():
                     c.join(timeout=60)
@@ -1427,7 +1798,7 @@ class CaptureSystem:
             # Stop the NAS uploader
             if self.use_nas and self.nas_uploader is not None:
                 if self.nas_uploader.is_alive():
-                    self.nas_uploader.join(60 * 10)  # 10 minutes
+                    self.nas_uploader.join(60 * 10)
                 if self.nas_uploader.is_alive():
                     log(f"[{self.__class__.__name__}::stop] NAS uploader did not stop within 10 minutes", 'error')
                 elif self.nas_uploader.exitcode not in (None, 0):
@@ -1449,14 +1820,14 @@ class CaptureSystem:
         log(f'[{self.__class__.__name__}::load_config] Loading config from {self.config_fpath}')
         with open(self.config_fpath) as f:
             config = json.load(f)
-        primary_camera = int(config.get('primary', 2))
+        primary_camera = self.primary_camera if self.primary_camera is not None else int(config.get('primary', 2))
+        secondary_mode = config.get('secondary_mode', 'SECONDARY')
         config_out = []
         m = 1
         for device in config['devices']:
-            sync_mode = 'FREE_RUN' if self.freerun_mode else ('PRIMARY' if int(device['physical_index']) == primary_camera else 'SECONDARY')
+            sync_mode = 'FREE_RUN' if self.freerun_mode else ('PRIMARY' if int(device['physical_index']) == primary_camera else secondary_mode)
             # set depth delay
-            if sync_mode == 'SECONDARY':
-                # multiples of 160us
+            if sync_mode == secondary_mode:
                 depth_delay = (m % 8) * 160
                 m += 1
             else:
@@ -1475,10 +1846,85 @@ class CaptureSystem:
         config_out = OrderedDict(config_out)
         return config_out
 
+    @staticmethod
+    def reboot_cameras(timeout: float = 60.0) -> int:
+        """
+        Reboot every connected camera and wait until they are all back. A camera whose capture process was killed can
+        keep refusing configuration changes until it is rebooted.
+
+        Parameters
+        ----------
+        timeout : float, optional
+            Seconds to wait for the cameras to reappear.
+
+        Returns
+        -------
+        int
+            Number of cameras that were rebooted.
+        """
+        assert porb is not None, 'pyorbbecsdk is required to reboot the cameras.'
+        ctx = porb.Context()
+        device_list = ctx.query_devices()
+        num_devices = device_list.get_count()
+        for i in range(num_devices):
+            device_list.get_device_by_index(i).reboot()
+        log(f'[CaptureSystem::reboot_cameras] Rebooting {num_devices} cameras...', 'info')
+        time.sleep(5)
+        deadline = time.monotonic() + timeout
+        while ctx.query_devices().get_count() < num_devices:
+            if time.monotonic() > deadline:
+                raise TimeoutError(f'Only {ctx.query_devices().get_count()} of {num_devices} cameras came back after rebooting')
+            time.sleep(1)
+        return num_devices
+
+    @classmethod
+    def generate_config(cls, primary_camera: Optional[int] = None, write: bool = True) -> Tuple[Path, dict]:
+        """
+        Build the camera config (``config/orbbec/c<N>.json``) for the cameras connected right now.
+
+        Cameras already listed in an existing config keep their physical index; new ones are appended in serial-number
+        order. Physical indices must follow the cameras' order around the stage, so check them after a first run.
+
+        Parameters
+        ----------
+        primary_camera : int, optional
+            Physical index of the camera that drives the sync cable. Defaults to the existing config's, or 1.
+        write : bool, optional
+            Write the config to disk. If False, the config is only returned.
+
+        Returns
+        -------
+        Tuple[Path, dict]
+            Path of the config and its content.
+        """
+        assert porb is not None, 'pyorbbecsdk is required to list the connected cameras.'
+        ctx = porb.Context()
+        device_list = ctx.query_devices()
+        serial_numbers = sorted(device_list.get_device_by_index(i).get_device_info().get_serial_number() for i in range(device_list.get_count()))
+        assert serial_numbers, 'No Orbbec camera is connected.'
+
+        config_fpath = PathUtils.config_path() / 'orbbec' / f'c{len(serial_numbers)}.json'
+        known = {}
+        if config_fpath.exists():
+            with open(config_fpath) as f:
+                previous = json.load(f)
+            known = {d['serial_number']: int(d['physical_index']) for d in previous['devices'] if d['serial_number'] in serial_numbers}
+            primary_camera = primary_camera if primary_camera is not None else int(previous.get('primary', 1))
+        free_indices = iter(i for i in range(1, len(serial_numbers) + 1) if i not in known.values())
+        devices = [dict(serial_number=sn, physical_index=known.get(sn) or next(free_indices)) for sn in serial_numbers]
+        config = dict(primary=primary_camera if primary_camera is not None else 1, devices=sorted(devices, key=lambda d: d['physical_index']))
+
+        if write:
+            config_fpath.parent.mkdir(parents=True, exist_ok=True)
+            with open(config_fpath, 'w') as f:
+                json.dump(config, f, indent=2)
+        return config_fpath, config
+
     def load_context(self):
         # noinspection PyArgumentList
         porb.Context.set_logger_level(porb.OBLogLevel.ERROR)
-        ctx = porb.Context(str(PathUtils.config_path() / 'orbbec' / 'orbbec_sdk.xml'))
+        sdk_config_fpath = PathUtils.config_path() / 'orbbec' / 'orbbec_sdk.xml'
+        ctx = porb.Context(str(sdk_config_fpath)) if sdk_config_fpath.exists() else porb.Context()
         ctx.enable_multi_device_sync(60_000)
         return ctx
 
@@ -1513,14 +1959,19 @@ class CaptureSystem:
 
 
 if __name__ == "__main__":
-    system = CaptureSystem(
-        config_name='s2x2_c10_freerun',
-        num_cameras=2
-    )
+    import click
 
-    try:
-        system.start()
-        while True:
-            time.sleep(1)
-    except KeyboardInterrupt:
-        system.stop()
+    @click.command()
+    @click.option("--primary-camera", type=click.IntRange(min=1), default=None, help="Physical index of the camera that drives the sync cable (default: keep the config's, or 1).")
+    @click.option("--dry-run", is_flag=True, help="Print the config instead of writing it.")
+    @click.option("--reboot", is_flag=True, help="Reboot every connected camera first, e.g. after a crashed capture left one unresponsive.")
+    def write_camera_config(primary_camera: Optional[int], dry_run: bool, reboot: bool):
+        """List the connected Orbbec cameras and write config/orbbec/c<N>.json for them."""
+        if reboot:
+            CaptureSystem.reboot_cameras()
+        config_fpath, config = CaptureSystem.generate_config(primary_camera=primary_camera, write=not dry_run)
+        for device in config['devices']:
+            click.echo(f"  {device['physical_index']:>3d}  {device['serial_number']}{'  (primary)' if device['physical_index'] == config['primary'] else ''}")
+        click.echo(f"{'Would write' if dry_run else 'Wrote'} {config_fpath}")
+
+    write_camera_config()
