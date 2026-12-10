@@ -42,7 +42,7 @@ Built with [Next.js (App Router)](https://nextjs.org) and [three.js](https://thr
 
 - **Node.js ≥ 18** (LTS recommended)  
 - A modern browser with **WebGL2** support (Chromium, Firefox, Safari TP recommended)  
-- Datasets placed under `public/reconstructions/` (you may symlink to external storage)
+- A `DATA_ROOT` directory containing one reconstruction directory per session
 
 ---
 
@@ -50,20 +50,22 @@ Built with [Next.js (App Router)](https://nextjs.org) and [three.js](https://thr
 
 1) **Install & run:**
 ```bash
-npm i
-npm run dev
+npm ci
+DATA_ROOT=/path/to/results/reconstructions npm run dev
 # or: yarn dev / pnpm dev / bun dev
 ```
 
 2) **Provide data:**  
-Place (or symlink) your sessions under:
+Set `DATA_ROOT` to a directory with this layout:
 
 ```
-public/reconstructions/
+<DATA_ROOT>/
   <Session_1>/
   <Session_2>/
   ...
 ```
+
+The processing pipeline creates `<RESULTS_ROOT>/reconstructions/<session>` links to completed reconstruction folders; point `DATA_ROOT` at `<RESULTS_ROOT>/reconstructions`.
 
 3) Open **http://localhost:3000**.
 
@@ -92,16 +94,17 @@ components/
   ThreeViewer.tsx                  # main viewer component
 
 public/
-  reconstructions/                 # served at /reconstructions/*
-    <Session_X>/
-      manifest.json
-      ...
   logo.svg                         # logo rendered by layout.tsx
+
+<DATA_ROOT>/
+  <Session_X>/
+    manifest.json
+    ...
 ```
 
 ### Routes & Behavior
 
-- **`/`** — Lists sessions (subfolders of `public/reconstructions`).  
+- **`/`** — Lists sessions (subfolders of `DATA_ROOT`).
   Each card shows `teaser_grid_*.mp4` if present. Teasers start **together** when ready and remain **time-synchronized**.
 
 - **`/session/:session`** — Lists reconstruction **ranges** for the session.  
@@ -123,10 +126,10 @@ public/
 
 ## Reconstruction File Structure
 
-The app expects a **session-based** layout under `public/reconstructions`:
+The app expects a **session-based** layout under `DATA_ROOT`:
 
 ```
-public/reconstructions/
+<DATA_ROOT>/
 ├─ Session_A/
 │  ├─ manifest.json
 │  ├─ teaser_grid_0001_120.mp4                # optional session-level grid teaser(s)
@@ -220,13 +223,13 @@ The grids search for MP4 teasers using the following patterns:
 
 - **Session-level grid teaser** (used on `/` and as a fallback in `/session/:session`):
   ```
-  public/reconstructions/${session}/teaser_grid_${pad4(frameStart)}_${pad3(totalFrames)}.mp4
+  ${DATA_ROOT}/${session}/teaser_grid_${pad4(frameStart)}_${pad3(totalFrames)}.mp4
   # e.g., teaser_grid_0001_120.mp4
   ```
 
 - **Range-level teaser** (preferred on `/session/:session`):
   ```
-  public/reconstructions/${session}/${rootDir}/teaser_${pad4(frameStart)}_${pad3(totalFrames)}.mp4
+  ${DATA_ROOT}/${session}/${rootDir}/teaser_${pad4(frameStart)}_${pad3(totalFrames)}.mp4
   # e.g., pcd_bilateral_temporal/teaser_0001_120.mp4
   ```
 
@@ -254,20 +257,15 @@ The viewer resolves these paths based on the selected `recon`, `depth`, and curr
 
 ## Configuration & Serving
 
-Assets under `public/reconstructions/` are served **statically** at:
+Assets under `DATA_ROOT` are served by a streaming route at:
 
 ```
 /reconstructions/<Session>/<...>
 ```
 
-Tips:
+Set `DATA_ROOT` to the same parent directory that contains the session links. The reconstruction route supports byte-range requests for media seeking and streams large assets rather than buffering entire files in memory.
 
-- For large datasets stored elsewhere, create a **symlink** into `public/reconstructions`:
-  ```bash
-  ln -s /data/my-datasets/Session_A public/reconstructions/Session_A
-  ```
 - Filenames are case-sensitive on most servers—keep naming consistent with the manifest.
-- If you cannot place files under `public/`, implement a **route handler** that maps `/reconstructions/*` to your external storage; the UI paths remain the same.
 
 ---
 
@@ -302,7 +300,7 @@ Tips:
 
 ## Troubleshooting
 
-- **Nothing appears in `/`** — Ensure your sessions are under `public/reconstructions/` and contain `manifest.json`.  
+- **Nothing appears in `/`** — Ensure `DATA_ROOT` is configured and contains session directories with `manifest.json`.
 - **Teasers don’t play or never start** — Verify teaser filenames match the naming convention and are readable by the server.  
 - **Viewer shows no geometry** — Confirm per-camera folders and frame files exist under the selected `rootDir` (`<recon>_<depthKey>`).  
 - **Autoplay blocked** — Confirm video tags are `muted` and `playsInline`.  

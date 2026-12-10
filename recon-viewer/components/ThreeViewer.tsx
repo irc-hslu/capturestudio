@@ -915,8 +915,10 @@ export default function ThreeViewer(p: Props) {
 
         posArr.set(buf, 0);
         colArr.set(fr.colors.subarray(0, n * 3), 0);
-        (posAttrRef.current as any).updateRange = {offset: 0, count: n * 3};
-        (colAttrRef.current as any).updateRange = {offset: 0, count: n * 3};
+        posAttrRef.current.clearUpdateRanges();
+        posAttrRef.current.addUpdateRange(0, n * 3);
+        colAttrRef.current.clearUpdateRanges();
+        colAttrRef.current.addUpdateRange(0, n * 3);
         posAttrRef.current.needsUpdate = true;
         colAttrRef.current.needsUpdate = true;
         ptsRef.current.geometry.setDrawRange(0, n);

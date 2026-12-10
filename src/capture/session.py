@@ -16,13 +16,13 @@ import h5py
 import numpy as np
 from dotenv import load_dotenv
 
-from capture.setup import CaptureSystem
-from utils.filesystem import LocalFilesystem
-
 src_root = Path(__file__).resolve().parent.parent
 sys.path.append(str(src_root))
 sys.path.append(str(src_root.parent / 'resources' / 'submodules' / 'videoflow'))
 load_dotenv(str(src_root.parent / '.env'))
+
+from capture.setup import CaptureSystem
+from utils.filesystem import LocalFilesystem
 
 from celery.canvas import chain
 from celery.result import AsyncResult
@@ -82,7 +82,7 @@ class CaptureSession:
                 experiment_name=session.system.experiment_name,
                 cam_names=[_.name for _ in sorted([d for d in session.system.fs.get_root().iterdir() if d.is_dir() and d.name != 'caliscope'], key=lambda p: int(p.name.split(' ')[0]))],
                 store_using_h5=session.system.store_using_h5,
-                termination_event=session.system.termination_event,
+                termination_event=session.system.nas_termination_event,
             )
         return session
 
@@ -106,19 +106,24 @@ class CaptureSession:
                                                  ).total_seconds()
             # Get all profile files' contents and remove files
             self.session_metadata['cam_profiles'] = {}
-            for p in self.system.producers:
-                with open(p.profile_path, 'r') as f:
-                    self.session_metadata['cam_profiles'][p.camera_sn] = json.load(f)
-                p.profile_path.unlink()
-            shutil.rmtree(self.system.fs.get_root() / 'profiles')
+            try:
+                for p in self.system.producers:
+                    if not p.profile_path.exists():
+                        log(f'Missing camera profile for {p.camera_sn}: {p.profile_path}', 'warning')
+                        continue
+                    with open(p.profile_path, 'r') as f:
+                        self.session_metadata['cam_profiles'][p.camera_sn] = json.load(f)
+                    p.profile_path.unlink()
+                profiles_root = self.system.fs.get_root() / 'profiles'
+                if profiles_root.exists():
+                    shutil.rmtree(profiles_root)
 
-            if self.monitor_thread:
-                self.monitor_thread.join(timeout=5)
+                if self.monitor_thread:
+                    self.monitor_thread.join(timeout=5)
 
-            # Save session metadata
-            self._save_session_metadata()
-
-            self.system.stop()
+                self._save_session_metadata()
+            finally:
+                self.system.stop()
 
     def _save_session_metadata(self):
         """Save session metadata to JSON file"""
@@ -473,13 +478,15 @@ class SyncedSession:
         # Get all cameras
         nas_cam_folders = sorted([item for item in (self.nas_path if self.nas_storage_type == 'h5' else (self.nas_path / 'raw_color')).iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
                                  key=lambda x: int(x.name.split(' ', 1)[0]))
+        if not nas_cam_folders:
+            raise FileNotFoundError(f"No camera folders found for session {self.session_name} at {self.nas_path}")
 
-        # FIX: copy session metadata file
         session_metadata_file_nas = self.nas_path / 'session_metadata.json'
         session_metadata_file_nas_cache = self.nas_cache_root / 'Orbbec_Fempto_Bolt' / self.orbbec_id / 'session_metadata.json'
-        if not session_metadata_file_nas_cache.parent.exists():
+        if not session_metadata_file_nas.is_file():
+            raise FileNotFoundError(f"Capture metadata not found: {session_metadata_file_nas}")
+        if force or not session_metadata_file_nas_cache.exists():
             session_metadata_file_nas_cache.parent.mkdir(parents=True, exist_ok=True)
-        if not session_metadata_file_nas.exists():
             shutil.copyfile(session_metadata_file_nas, session_metadata_file_nas_cache)
 
         # Per-cam download worker
@@ -1076,6 +1083,14 @@ class SyncedSession:
     show_choices=True,
 )
 @click.option(
+    "--buffer-slots",
+    type=click.IntRange(min=1),
+    default=64,
+    prompt="Shared-memory frame slots per camera",
+    show_default=True,
+    help="Bounds the per-camera capture queue; lower this if /dev/shm is limited.",
+)
+@click.option(
     "--use-h5",
     type=click.Choice(["Yes", "No"], case_sensitive=False),
     default="Yes",
@@ -1122,7 +1137,7 @@ class SyncedSession:
     prompt="Sony ID",
     show_default=True,
 )
-def ask_session_info(performer_name, performance_index, n_cameras, n_depth_cameras, primary_camera, is_calibration, calibration_pattern, storage_batch_size, use_h5, color_resolution, color_fps, depth_resolution, depth_fps, sony_id):
+def ask_session_info(performer_name, performance_index, n_cameras, n_depth_cameras, primary_camera, is_calibration, calibration_pattern, storage_batch_size, buffer_slots, use_h5, color_resolution, color_fps, depth_resolution, depth_fps, sony_id):
     click.echo("------------------------------------------------------------------------------")
     click.echo(f"Session Information:")
     click.echo(f"Performer's Name: {performer_name}")
@@ -1134,13 +1149,17 @@ def ask_session_info(performer_name, performance_index, n_cameras, n_depth_camer
     if is_calibration.lower() == "yes":
         click.echo(f"Calibration Pattern: {calibration_pattern}")
     click.echo(f"Storage Batch Size: {storage_batch_size}")
+    click.echo(f"Shared-memory buffer slots per camera: {buffer_slots}")
     click.echo(f"Store using HDF5: {use_h5}")
     click.echo(f"Color Resolution: {color_resolution}")
     click.echo(f"Color FPS: {color_fps}")
     click.echo(f"Depth Resolution: {depth_resolution}")
     click.echo(f"Depth FPS: {depth_fps}")
     click.echo(f"Sony ID: {sony_id}")
-    assert not (depth_fps == "30" and depth_resolution == "1024p"), "30 FPS is not supported for 1024p depth resolution. Please select 15 FPS instead."
+    if depth_fps == "30" and depth_resolution == "1024p":
+        raise click.ClickException(
+            "30 FPS is not supported for 1024p depth resolution. Please select 15 FPS instead."
+        )
     return dict(
         performer_name=performer_name,
         performance_index=performance_index,
@@ -1150,6 +1169,7 @@ def ask_session_info(performer_name, performance_index, n_cameras, n_depth_camer
         is_calibration=is_calibration.lower() == "yes",
         calibration_pattern_type=calibration_pattern.lower(),
         storage_batch_size=int(storage_batch_size),
+        num_mem_slots=buffer_slots,
         store_using_h5=use_h5.lower() == "yes",
         use_4k_color=color_resolution == "2160p",
         use_1k_depth=depth_resolution == "1024p",
