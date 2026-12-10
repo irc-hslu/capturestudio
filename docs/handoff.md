@@ -68,7 +68,7 @@ Answer the prompts. The defaults are good unless stated below:
 | Prompt                          | Answer                                                                        |
 |---------------------------------|-------------------------------------------------------------------------------|
 | Total number of cameras         | Number of connected cameras (must match your `c<N>.json`).                    |
-| Number of depth cameras         | `all` (default). Calibration needs depth on every camera.                     |
+| Number of depth cameras         | `all` (default). `hslu` calibration needs depth on every camera.              |
 | Primary camera                  | `config` (default): the primary from your `c<N>.json`.                        |
 | Is this a calibration run?      | `Yes` for the calibration session, `No` for performances.                     |
 | Printed board pattern           | `charuco_6x4_a2` (calibration runs only).                                     |
@@ -148,10 +148,13 @@ All commands are run from the repository root. `--session-name` is the name the 
    PYTHONPATH=src uv run python -m capture.submit \
      --capture-path "out/Captures/<calibration capture folder>" \
      --session-name Calib_1 \
-     --calibrate HSLU --wait
+     --calibrate hslu --wait
    ```
 
-   Add `--board-square-size-cm <size>` if the capture did not record the size, or recorded a wrong one.
+   Add `--board-square-size-cm <size>` if the capture did not record the size, or recorded a wrong one. Either method
+   works and keeps the cameras' factory intrinsics, solving only the camera poses: `hslu` lifts the board corners to 3D
+   with depth, so it needs depth on every camera; `caliscope` runs Caliscope's bundle adjustment on the 2D corners only,
+   so it does not. Reconstruction uses whichever calibration of the session was written last.
 
 2. Performance, preprocessing only (segmentation masks, optical flow, depth alignment and filtering):
 

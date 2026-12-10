@@ -66,6 +66,7 @@ dependencies = [
     "loguru",
     "diff-gauss",
     "lightglue",
+    "caliscope==0.13.0",
 ]
 
 [tool.uv]
