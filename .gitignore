@@ -18,3 +18,5 @@ config/orbbec/*.json
 .agents/
 __pycache__/
 Log/
+checkpoints.zip
+torch_home/

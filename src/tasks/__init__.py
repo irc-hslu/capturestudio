@@ -104,7 +104,6 @@ NOISY_LOGGERS = [
     "urllib3", "botocore", "boto3", "s3transfer",
     "PIL", "matplotlib", "numba", "asyncio", "kombu", "amqp",
     # Neptune
-    "neptune", "neptune.new",
 ]
 
 

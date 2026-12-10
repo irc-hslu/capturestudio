@@ -18,32 +18,26 @@ Gaussian splats, Docker (for the message broker), and Orbbec Femto Bolt cameras 
 
    ```bash
    git clone --recurse-submodules git@github.com:irc-hslu/capturestudio.git && cd capturestudio
-   git checkout dev
    uv sync
-   ```
-
-   Then put the two preprocessing checkpoints under `$TORCH_HOME/checkpoints/` (see step 2 for `TORCH_HOME`):
-
-   | Checkpoint                         | Used for            | Where to get it                                                                                     |
-   |------------------------------------|---------------------|-----------------------------------------------------------------------------------------------------|
-   | `sam/sam3.pt`                      | Segmentation masks  | [facebook/sam3](https://huggingface.co/facebook/sam3) on Hugging Face (request access first).        |
-   | `videoflow/BOF_sintel.pth`         | Optical flow        | The [VideoFlow](https://github.com/XiaoyuShi97/VideoFlow) release checkpoints.                      |
-
-   Set `SAM3_CKPT` in `.env` if you keep `sam3.pt` somewhere else.
-
-2. Create your `.env` from the template and set at least these paths:
-
-   ```bash
    cp .env.example .env
    ```
 
-   | Variable              | What it is                                                                         |
-   |-----------------------|------------------------------------------------------------------------------------|
-   | `CAPTURESTUDIO_CACHE` | Where processed frames are written. Use a fast local disk with plenty of space.    |
-   | `RESULTS_ROOT`        | Where reconstructions and videos end up (defaults to `out/`).                      |
-   | `TORCH_HOME`          | Where model checkpoints are downloaded to.                                         |
+2. In `.env`, set these paths (leave the `NAS*` variables as they are; local captures don't use them):
 
-   Leave the `NAS*` variables as they are; they are not used for local captures.
+   | Variable              | What it is                                                                      |
+   |-----------------------|---------------------------------------------------------------------------------|
+   | `CAPTURESTUDIO_CACHE` | Where processed frames are written. A fast local disk with plenty of space.     |
+   | `RESULTS_ROOT`        | Where reconstructions and videos end up (defaults to `out/`).                   |
+   | `TORCH_HOME`          | Where the model checkpoints live. Set it to the `torch_home` folder in the repo. |
+
+   Put the `checkpoints.zip` we send you in the repo root and unzip it:
+
+   ```bash
+   unzip -q checkpoints.zip -d torch_home
+   ```
+
+   This gives `torch_home/checkpoints/` with `sam/sam3.pt` (segmentation), `videoflow/BOF_sintel.pth` (optical flow)
+   and `gpsgaussian/gps-154-best.pth`, `gpsgaussian/gps-85-best.pth` (Gaussian splats).
 
 3. Plug in all cameras and write the camera config. This lists the connected cameras and creates
    `config/orbbec/c<N>.json`, where `N` is the number of cameras:

@@ -272,8 +272,8 @@ if __name__ == "__main__":
     start_frame_  = 1200
     total_frames_ = 300
     gs_regressor_model_ = 'gps'  # only 'gps' is supported for now
-    # gps_regressor_ckpt_ = 'gpsgaussian/RGBD2GS_Regression_latest_0708_psnr_38_91.pth'  # 'neptune://85/best'  # 'gpsgaussian/gps_21_stage2_final.pth', 'neptune://85/best'
-    # gps_regressor_ckpt_ = 'neptune://154/best'  # 'neptune://85/best'  # 'gpsgaussian/gps_21_stage2_final.pth', 'neptune://85/best'
+    # gps_regressor_ckpt_ = 'gpsgaussian/RGBD2GS_Regression_latest_0708_psnr_38_91.pth'  # 'gpsgaussian/gps-85-best.pth'  # 'gpsgaussian/gps_21_stage2_final.pth', 'gpsgaussian/gps-85-best.pth'
+    # gps_regressor_ckpt_ = 'gpsgaussian/gps-154-best.pth'  # 'gpsgaussian/gps-85-best.pth'  # 'gpsgaussian/gps_21_stage2_final.pth', 'gpsgaussian/gps-85-best.pth'
     disparity_estimator_model_ = 'raftstereo'  # 'raftstereo' or 'foundationstereo'
     # disparity_estimator_ckpt_ = gps_regressor_ckpt_ if disparity_estimator_model_ == 'raftstereo' else 'vitl'  # for foundation stereo: 'vits', 'vitl'  |  for gps: <same as gps_regressor_ckpt_>
     frame_creators_ = [
@@ -337,7 +337,7 @@ if __name__ == "__main__":
     # [start] ---------------------------------------------------
     output_dir_this_ = output_dir_ / 'pcd_vs_gs'
     output_dirs_this_ = []
-    gs_regressor_ckpt_this_ = 'neptune://154/best'
+    gs_regressor_ckpt_this_ = 'gpsgaussian/gps-154-best.pth'
     for depth_filter_ in ['bilateral_temporal', 'stereo|raftstereo']:
         # noinspection PyTypeChecker
         dataset_ = MultiSessionDataset(
@@ -560,7 +560,7 @@ if __name__ == "__main__":
     # )
     # # - GPS-85-RS: Intrinsics Fix / RaftStereo
     # gs_regressor_model_ = 'gps'
-    # gps_regressor_ckpt_ = 'neptune://85/best'
+    # gps_regressor_ckpt_ = 'gpsgaussian/gps-85-best.pth'
     # disparity_estimator_model_ = 'raftstereo'
     # disparity_estimator_checkpoint_ = gps_regressor_ckpt_
     # output_video_path_ = PathUtils().out_path() / 'results' / 'Thanos_2_Perf_1' / 'vanilla_gps_evaluation' / f'gps_85_rs.mp4'
@@ -592,7 +592,7 @@ if __name__ == "__main__":
     #     )
     # # - GPS-85: Depth BFS
     # gs_regressor_model_ = 'gps'
-    # gps_regressor_ckpt_ = 'neptune://85/best'
+    # gps_regressor_ckpt_ = 'gpsgaussian/gps-85-best.pth'
     # output_video_path_ = PathUtils().out_path() / 'results' / 'Thanos_2_Perf_1' / 'vanilla_gps_evaluation' / f'gps_85.mp4'
     # output_video_path_.parent.mkdir(parents=True, exist_ok=True)
     # dataset_ = MultiSessionDataset(
@@ -624,7 +624,7 @@ if __name__ == "__main__":
     # # -----------------------------------------------------------
     # # - GPS-154-RS: Intrinsics Fix / RaftStereo
     # gs_regressor_model_ = 'gps'
-    # gps_regressor_ckpt_ = 'neptune://154/best'
+    # gps_regressor_ckpt_ = 'gpsgaussian/gps-154-best.pth'
     # disparity_estimator_model_ = 'raftstereo'
     # disparity_estimator_checkpoint_ = gps_regressor_ckpt_
     # output_video_path_ = PathUtils().out_path() / 'results' / 'Thanos_2_Perf_1' / 'vanilla_gps_evaluation' / f'gps_154_rs.mp4'
@@ -656,7 +656,7 @@ if __name__ == "__main__":
     #     )
     # # - GPS-154: Depth BFS
     # gs_regressor_model_ = 'gps'
-    # gps_regressor_ckpt_ = 'neptune://154/best'
+    # gps_regressor_ckpt_ = 'gpsgaussian/gps-154-best.pth'
     # output_video_path_ = PathUtils().out_path() / 'results' / 'Thanos_2_Perf_1' / 'vanilla_gps_evaluation' / f'gps_154.mp4'
     # output_video_path_.parent.mkdir(parents=True, exist_ok=True)
     # dataset_ = MultiSessionDataset(

@@ -1201,13 +1201,13 @@ if __name__ == '__main__':
     # thuman_root_ = Path('/media/charisoudis/nas_transmixr/Simone/Volumetric_Video/Human Datasets/THuman2_1/rendered@2m')
     # # read RGBDImages
     # rgbd_0_ = RGBDImage.from_thuman(thuman_root_, model=0, main_cam_idx=0, sub_cam_idx=0)
-    # gs_0_ = GSImage.from_rgbd_image(rgbd_0_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://85/best')
+    # gs_0_ = GSImage.from_rgbd_image(rgbd_0_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-85-best.pth')
     # rgbd_1_ = RGBDImage.from_thuman(thuman_root_, model=0, main_cam_idx=0, sub_cam_idx=2)
-    # gs_1_ = GSImage.from_rgbd_image(rgbd_1_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://85/best')
+    # gs_1_ = GSImage.from_rgbd_image(rgbd_1_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-85-best.pth')
     # rgbd_2_ = RGBDImage.from_thuman(thuman_root_, model=0, main_cam_idx=0, sub_cam_idx=3)
-    # gs_2_ = GSImage.from_rgbd_image(rgbd_2_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://85/best')
+    # gs_2_ = GSImage.from_rgbd_image(rgbd_2_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-85-best.pth')
     # rgbd_3_ = RGBDImage.from_thuman(thuman_root_, model=0, main_cam_idx=0, sub_cam_idx=1)
-    # gs_3_ = GSImage.from_rgbd_image(rgbd_3_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://85/best')
+    # gs_3_ = GSImage.from_rgbd_image(rgbd_3_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-85-best.pth')
     # virtual_rgbd_ = RGBDImage.from_thuman(thuman_root_, model=0, main_cam_idx=0, sub_cam_idx=1)
     # # create a N4 frame, with the stitched reconstruction is projected to the virtual camera, shown as the main, and the projection to the ground truth cameras shown in satellite cameras
     # frame_creator_ = N4FrameCreator(mode='depth_recon|depth_gt')
@@ -1267,7 +1267,7 @@ if __name__ == '__main__':
 
     gs_frame_ = frame_creator_.forward(
         gt_images=[
-            GSImage.from_rgbd_image(rgbd_i_, gs_regressor_model='gps', gs_regressor_checkpoint='neptune://85/best')
+            GSImage.from_rgbd_image(rgbd_i_, gs_regressor_model='gps', gs_regressor_checkpoint='gpsgaussian/gps-85-best.pth')
             for rgbd_i_ in all_rgbds_
         ],
         virtual_intrinsic=virtual_rgbd_.intrinsic,
