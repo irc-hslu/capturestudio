@@ -1,7 +1,7 @@
 import itertools
 from bisect import bisect_right
 from pathlib import Path
-from typing import List, Literal, Union, Tuple, Dict, Optional, Callable
+from typing import List, Literal, Union, Tuple, Dict, Optional, Callable, Sequence
 
 import cv2
 import numpy as np
@@ -26,7 +26,9 @@ class SingleSessionDataset(Dataset):
                  transforms: Optional[List[Callable]] = None,
                  return_of: bool = False,
                  rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
-                 use_color_luts: bool = True):
+                 use_color_luts: bool = True,
+                 use_mask: bool = True,
+                 depth_confinement_quadratics: Optional[List[Tuple[np.ndarray, np.ndarray, float]]] = None):
         self.session_root = Path(session_root)
         self.session_name = self.session_root.name
         self.cam_indices = cam_indices
@@ -85,8 +87,10 @@ class SingleSessionDataset(Dataset):
         self.src_image_size_hw = first_src_image.shape[:2]
         self.transforms = transforms if transforms is not None else []
 
-        self._has_mask = True
-        self._ensure_segmentation_masks_exist()
+        self._has_mask = use_mask
+        if self._has_mask:
+            self._ensure_segmentation_masks_exist()
+        self.depth_confinement_quadratics = depth_confinement_quadratics
         self._depth_dirname = 'depth_aligned' if depth_filter is None or depth_filter == 'aligned' else f'depth_filtering_{depth_filter}'
         log(f'[{self.__class__.__name__}::__init__] Number of frames in dataset: {self.n_frames}', 'info')
 
@@ -128,6 +132,13 @@ class SingleSessionDataset(Dataset):
                 depth_map = np.zeros(rgb_image.shape[:2], dtype=np.float32)
             for transform in self.transforms:
                 rgb_image, mask_image, depth_map = transform(rgb_image, mask_image, depth_map, cam_idx_s0=cam_idx_rel)
+            if self.depth_confinement_quadratics is not None and cam_idx_rel < len(self.depth_confinement_quadratics):
+                A, B, C = self.depth_confinement_quadratics[cam_idx_rel]
+                outside = (depth_map * (depth_map * A + B) + C) > 0.0  # (H, W)
+                depth_map[outside] = 0.0
+                mask_image[outside] = 0
+            if not self._has_mask:
+                mask_image = ((depth_map > 0.0) * 255).astype(np.uint8)
             rgb_images.append(rgb_image)
             masks.append(mask_image)
             depths.append(depth_map)
@@ -215,10 +226,16 @@ class MultiSessionDataset(Dataset):
                  is_cam_indices_s0: bool = False,
                  return_of: bool = False,
                  rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
-                 use_color_luts: bool = True):
+                 use_color_luts: bool = True,
+                 use_mask: bool = True,
+                 depth_confinement_radius_m: Optional[float] = None,
+                 depth_confinement_center: Optional[Union[np.ndarray, Sequence[float]]] = None):
         self.depth_filter = depth_filter
         self.calibration_session_name = calibration_session_name
         self.session_names = session_names
+        self.use_mask = use_mask
+        self.depth_confinement_radius_m = depth_confinement_radius_m
+        self.depth_confinement_center = depth_confinement_center
         self.session_roots = []
         for session_name in session_names:
             _root = PathUtils.capturestudio_cache_path()
@@ -258,6 +275,7 @@ class MultiSessionDataset(Dataset):
             raise FileNotFoundError(f"Calibration session {self.calibration_session_name} not found")
         all_calibration_data = CalibrationData.from_session(
             session_path=_calibration_session_path,
+            estimate_floor=True,
         )
         if target_image_size_hw is not None and rotate is not None:
             all_calibration_data = (all_calibration_data
@@ -267,8 +285,18 @@ class MultiSessionDataset(Dataset):
             all_calibration_data = all_calibration_data.rotate(rotate)
         elif target_image_size_hw is not None and rotate is None:
             all_calibration_data = all_calibration_data.resize(*target_image_size_hw, apply_intrinsics_fix=apply_intrinsics_fix)
-        cam_indices_s0 = [_ - 1 for _ in list(cam_indices)]
+        cam_indices_s0 = CalibrationData.cam_ids_to_indices_s0(list(cam_indices), all_calibration_data.cam_names, len(all_calibration_data))
         self.calibration_data = all_calibration_data[cam_indices_s0]
+
+        confine_quads = None
+        if depth_confinement_radius_m is not None:
+            if depth_confinement_center is None:
+                from utils.vis import VisUtils
+                c2ws = self.calibration_data.extrinsics_c2w
+                look, _ = VisUtils.compute_mean_look_at_and_up(c2ws[:, :3, 3], c2ws[:, :3, :3])
+                depth_confinement_center = look.cpu().numpy()
+            self.depth_confinement_center = np.asarray(depth_confinement_center, dtype=np.float32)
+            confine_quads = self._depth_confinement_quadratics(self.calibration_data, self.target_image_size_hw, self.depth_confinement_center, depth_confinement_radius_m)
 
         # read training and validation data
         self.training_datasets = {
@@ -282,7 +310,9 @@ class MultiSessionDataset(Dataset):
                     transforms=self.calibration_data.get_preprocessing_transforms(),
                     return_of=return_of,
                     rotate=rotate,
-                    use_color_luts=use_color_luts
+                    use_color_luts=use_color_luts,
+                    use_mask=use_mask,
+                    depth_confinement_quadratics=confine_quads
                 )
                 for session_root in self.session_roots
             ]
@@ -468,35 +498,75 @@ class MultiSessionDataset(Dataset):
                     cache_key_prefix=f"{self.calibration_session_name}".lower()
                 )
 
-    def get_camera_orbit(self, orbit_type: Literal['interpolated', 'audience'] = 'interpolated', floor_wall_data: Optional[dict] = None, reconstruction_idx: Optional[List[int]] = None, **trajectory_kwargs):
-        # Estimate floor and wall
-        from reconstruction.primitive.pcd import RGBDImage
-        from reconstruction.vis.dataset_visualizer import DatasetVisualizer
-        ds_with_unfiltered_depth = self if self.depth_filter == 'aligned' else self.__class__(
-            calibration_session_name=self.calibration_session_name,
-            cam_indices=self.cam_indices,
-            session_names=self.session_names,
-            depth_filter='aligned',
-            use_stereo=self.use_stereo,
-            target_image_size_hw=self.target_image_size_hw,
-            apply_intrinsics_fix=self.apply_intrinsics_fix,
-            is_cam_indices_s0=self.is_cam_indices_s0,
-            return_of=False,
-            rotate=self.rotate,
-            use_color_luts=self.use_color_luts
-        )
-        first_rgbd_images = DatasetVisualizer.sft_format_to_rgbd_images(ds_with_unfiltered_depth[0])
-        # first_pcd = PixelPoints.from_partials(*[_.unproject() for _ in first_rgbd_images]).save_ply(f'/root/capturestudio2/src/{self.session_names[0].split("_")[0].lower()}_first_pcd_stitched.ply')
-        # print('done')
-        # exit(0)
+    @staticmethod
+    def _depth_confinement_quadratics(calibration_data, image_size_hw: Tuple[int, int], center: np.ndarray, radius_m: float) -> List[Tuple[np.ndarray, np.ndarray, float]]:
+        """
+        Per-pixel quadratics that test whether a depth lies outside a sphere.
 
+        A pixel ray is ``p(d) = o + d * r`` with ``r = R @ K^-1 @ (u, v, 1)``. The point is outside the sphere when
+        ``A * d^2 + B * d + C > 0``, with ``A = |r|^2``, ``B = 2 r . (o - center)`` and ``C = |o - center|^2 - radius^2``.
+
+        Parameters
+        ----------
+        calibration_data : CalibrationData
+            Calibration of the cameras, already resized to ``image_size_hw``.
+        image_size_hw : Tuple[int, int]
+            Image size as (H, W).
+        center : np.ndarray
+            Sphere center in world coordinates, shape (3,).
+        radius_m : float
+            Sphere radius in meters.
+
+        Returns
+        -------
+        List[Tuple[np.ndarray, np.ndarray, float]]
+            One (A, B, C) per camera, with A and B of shape (H, W).
+        """
+        H, W = image_size_hw
+        ys, xs = np.meshgrid(np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing='ij')  # (H, W)
+        quads = []
+        for i in range(len(calibration_data)):
+            K = calibration_data.intrinsics[i].cpu().numpy().astype(np.float32)
+            c2w = calibration_data.extrinsics_c2w[i].cpu().numpy().astype(np.float32)
+            rc = np.stack([(xs - K[0, 2]) / K[0, 0], (ys - K[1, 2]) / K[1, 1], np.ones_like(xs)], axis=-1)  # (H, W, 3)
+            d = rc @ c2w[:3, :3].T  # (H, W, 3)
+            t = c2w[:3, 3] - center  # (3,)
+            A = np.sum(d ** 2, axis=-1)  # (H, W)
+            B = 2.0 * np.sum(d * t, axis=-1)  # (H, W)
+            C = float(np.sum(t ** 2) - float(radius_m) ** 2)
+            quads.append((A, B, C))
+        return quads
+
+    def get_camera_orbit(self, orbit_type: Literal['interpolated', 'audience', '360', 'circular', 'full_360'] = 'interpolated', floor_wall_data: Optional[dict] = None, reconstruction_idx: Optional[List[int]] = None, **trajectory_kwargs):
+        # Estimate floor and wall
         if floor_wall_data is None:
-            floor_wall_data = RGBDImage.estimate_floor(
-                *first_rgbd_images,
-                export=False,
-                export_path=f'/root/capturestudio2/src/{self.session_names[0].lower()}_floor_wall.png',
-                wall_overshoot_m=trajectory_kwargs.pop('wall_overshoot_m', 2.0),
-            )
+            if self.calibration_data.floor_plane is not None:
+                floor_wall_data = {
+                    'floor_normal': self.calibration_data.floor_plane.normal.detach().cpu().numpy().astype(np.float64),
+                    'floor_offset': float(self.calibration_data.floor_plane.offset.detach().cpu().item())
+                }
+            else:
+                from reconstruction.primitive.pcd import RGBDImage
+                from reconstruction.vis.dataset_visualizer import DatasetVisualizer
+                ds_with_unfiltered_depth = self if self.depth_filter == 'aligned' else self.__class__(
+                    calibration_session_name=self.calibration_session_name,
+                    cam_indices=self.cam_indices,
+                    session_names=self.session_names,
+                    depth_filter='aligned',
+                    use_stereo=self.use_stereo,
+                    target_image_size_hw=self.target_image_size_hw,
+                    apply_intrinsics_fix=self.apply_intrinsics_fix,
+                    is_cam_indices_s0=self.is_cam_indices_s0,
+                    return_of=False,
+                    rotate=self.rotate,
+                    use_color_luts=self.use_color_luts
+                )
+                first_rgbd_images = DatasetVisualizer.sft_format_to_rgbd_images(ds_with_unfiltered_depth[0])
+                floor_wall_data = RGBDImage.estimate_floor(
+                    *first_rgbd_images,
+                    export=False,
+                    wall_overshoot_m=trajectory_kwargs.pop('wall_overshoot_m', 2.0),
+                )
         # FIX: if wall was estimated "in front of" the chord, make the bulging "toward" the wall so that it ends up being away from it
         wall_overshoot_m = floor_wall_data.pop('wall_overshoot_m', 2.0)
         if wall_overshoot_m < 0 and 'bulge_mode' not in trajectory_kwargs:
@@ -521,6 +591,17 @@ class MultiSessionDataset(Dataset):
                 calibration_session=self.calibration_session_name,
                 trajectory_idx=self.cam_indices,
                 reconstruction_idx=reconstruction_idx if reconstruction_idx is not None else self.cam_indices, # only those will be used for closest-camera-assignment
+                image_size_hw=self.target_image_size_hw,
+                rotate=self.rotate,
+                **(floor_wall_data | trajectory_kwargs)
+            )
+
+        if orbit_type in ['360', 'circular', 'full_360']:
+            from reconstruction.vis.cam_orbit import CircularCameraOrbit
+            return CircularCameraOrbit.from_session(
+                calibration_session=self.calibration_session_name,
+                trajectory_idx=self.cam_indices,
+                reconstruction_idx=reconstruction_idx if reconstruction_idx is not None else self.cam_indices,
                 image_size_hw=self.target_image_size_hw,
                 rotate=self.rotate,
                 **(floor_wall_data | trajectory_kwargs)

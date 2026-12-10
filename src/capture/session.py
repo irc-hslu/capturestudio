@@ -644,6 +644,8 @@ class SyncedSession:
 
     def calibrate(self, calibration_method: Literal['Caliscope', 'MultiCamCalib', 'HSLU'], start_offset: int = 0, total_frames: int = -1, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None) -> 'SyncedSession':
         nas_cam_folders = self.nas_cam_folders
+        if (self.capturestudio_cache_path / 'orbbec').exists():
+            nas_cam_folders = [item for item in nas_cam_folders if (self.capturestudio_cache_path / 'orbbec' / f'cam{int(item.name.split(" ", 1)[0]):02d}').exists()]
         if calibration_method == 'Caliscope':
             video_generation_tasks = [
                 TaskSpec(
@@ -764,6 +766,8 @@ class SyncedSession:
             assert rotate in ['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'], f"Invalid rotate value: {rotate}. Must be one of '90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'."
 
         nas_cam_folders = self.nas_cam_folders
+        if (self.capturestudio_cache_path / 'orbbec').exists():
+            nas_cam_folders = [item for item in nas_cam_folders if (self.capturestudio_cache_path / 'orbbec' / f'cam{int(item.name.split(" ", 1)[0]):02d}').exists()]
         all_cam_tasks = []
         for nas_cam_folder in nas_cam_folders:
             nas_cam_name = nas_cam_folder.name

@@ -43,7 +43,9 @@ def bilateral_filter_cuda_torch(depth_map, prev_color_image, color_image, prev_m
     depth_map = depth_map.view(B, H, W).contiguous().to(device)  # [B, H, W]
     prev_depth_map = prev_depth_map.view(B, H, W).contiguous().to(device)  # [B, H, W]
     color_image = color_image.view(B, 3, H, W).permute(0, 2, 3, 1).contiguous().to(device)  # [B, H, W, 3]
+    prev_color_image = prev_color_image.view(B, 3, H, W).permute(0, 2, 3, 1).contiguous().to(device)  # [B, H, W, 3]
     mask = mask.view(B, H, W).contiguous().to(device)  # [B, H, W]
+    prev_mask = prev_mask.view(B, H, W).contiguous().to(device)  # [B, H, W]
     if isinstance(optical_flow, tuple):
         flow_fwd, flow_bwd = optical_flow
     else:

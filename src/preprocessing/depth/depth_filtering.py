@@ -268,12 +268,13 @@ def generate_filtered_depth_maps(depth_dir: str, color_dir: str, mask_dir: str, 
             mask = None
         flow = None
         if 'temporal' in filter_type:
-            flow_bwd_file = flow_dir / f'{color_file.stem}.png'
-            assert i == 0 or flow_bwd_file.exists(), f"Flow file {flow_bwd_file} does not exist. Please generate optical flow first."
-            try:
-                flow = PathUtils.read_file(flow_bwd_file, png_type='flow')  # (2, H, W)
-            except (RuntimeError, ValueError) as e:
-                log(f'\t\t[{flow_bwd_file.parent.parent.name}/{flow_bwd_file.parent.name}/{flow_bwd_file.name}] {str(e)}', 'error')
+            if i > 0:
+                flow_bwd_file = flow_dir / f'{color_file.stem}.png'
+                assert flow_bwd_file.exists(), f"Flow file {flow_bwd_file} does not exist. Please generate optical flow first."
+                try:
+                    flow = PathUtils.read_file(flow_bwd_file, png_type='flow')  # (2, H, W)
+                except (RuntimeError, ValueError) as e:
+                    log(f'\t\t[{flow_bwd_file.parent.parent.name}/{flow_bwd_file.parent.name}/{flow_bwd_file.name}] {str(e)}', 'error')
         return img, depth, mask, flow
 
     log(f'Filtering depth maps from dir {depth_dir} with type: {filter_type}', 'info')
