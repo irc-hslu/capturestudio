@@ -1,11 +1,11 @@
 from pathlib import Path
-from typing import Optional, Literal, Tuple
+from typing import Literal
 
 import numpy as np
 import torch
 from tqdm import tqdm
 
-from utils.misc import PathUtils
+from utils.misc import BackgroundWriter, PathUtils, prefetch
 
 
 @torch.no_grad()
@@ -105,26 +105,20 @@ def align_depth_to_color_for_cam(depth_dir: str, out_dir: str, parameters_dir: s
         add_target_distortion=False
     )
     aligner.prepare("cuda")  # Upload/precompute coefficient LUTs once.
-    for i, (depth_path, aligned_depth_path) in tqdm(enumerate(zip(all_depth_files, dest_depth_files)), desc=f'Aligning depth frames (cam: {depth_dir.parent.name})', disable=celery_app is not None):
-        if aligned_depth_path.exists() and depth_format == 'png' and PathUtils.verify_file(aligned_depth_path) and not force:
-            continue
-
-        # Load depth frame
-        depth = PathUtils.read_file(depth_path, png_type='depth')
-        # check if already aligned (size matches color size)
-        if depth.shape[0] != color_size_hw[0] or depth.shape[1] != color_size_hw[1]:
-            # Align depth frame to color frame
-            # aligned_depth = aligner(depth, method='quad')
-            aligned_depth = aligner.D2C(
-                torch.from_numpy(depth).to("cuda", non_blocking=True),
-                return_torch=True,
-                conservative_raster=True,
-            ).cpu().numpy()
-        else:
-            aligned_depth = depth
-
-        # Save aligned depth frame
-        PathUtils.write_file(aligned_depth_path, aligned_depth, png_type='depth')
+    todo = [(depth_path, aligned_depth_path) for depth_path, aligned_depth_path in zip(all_depth_files, dest_depth_files)
+            if force or depth_format != 'png' or not (aligned_depth_path.exists() and PathUtils.verify_file(aligned_depth_path))]
+    depths = prefetch(lambda path: PathUtils.read_file(path, png_type='depth'), [depth_path for depth_path, _ in todo])
+    with BackgroundWriter() as writer:
+        for (depth_path, aligned_depth_path), depth in tqdm(zip(todo, depths), total=len(todo), desc=f'Aligning depth frames (cam: {depth_dir.parent.name})', disable=celery_app is not None):
+            if depth.shape[0] != color_size_hw[0] or depth.shape[1] != color_size_hw[1]:
+                aligned_depth = aligner.D2C(
+                    torch.from_numpy(depth).to("cuda", non_blocking=True),
+                    return_torch=True,
+                    conservative_raster=True,
+                ).cpu().numpy()  # (H, W)
+            else:
+                aligned_depth = depth
+            writer.write(aligned_depth_path, aligned_depth, png_type='depth', fsync=False)
 
     del aligner
     torch.cuda.empty_cache()

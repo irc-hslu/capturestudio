@@ -1,5 +1,6 @@
 import copy
 import json
+import os
 import shutil
 import struct
 import sys
@@ -7,13 +8,12 @@ import threading
 import time
 from bisect import bisect_right
 from datetime import datetime
+from multiprocessing import Event
 from pathlib import Path
 from typing import Union, Literal, Optional, List, Dict, Tuple
 
 import click
-import cv2.aruco
 import h5py
-import numpy as np
 from dotenv import load_dotenv
 
 src_root = Path(__file__).resolve().parent.parent
@@ -21,12 +21,14 @@ sys.path.append(str(src_root))
 sys.path.append(str(src_root.parent / 'resources' / 'submodules' / 'videoflow'))
 load_dotenv(str(src_root.parent / '.env'))
 
-from capture.setup import CaptureSystem
+from capture.setup import CaptureSystem, LiveStager
 from utils.filesystem import LocalFilesystem
 
 from celery.canvas import chain
 from celery.result import AsyncResult
 
+from tasks.calibration import DEFAULT_CALIBRATION_PATTERN
+from tasks.download import staged_marker
 from tasks.pipeline import TaskSpec, GroupSpec, ChainSpec, ChordSpec, Stage, Pipeline
 from utils.excel import ExcelUtils
 from utils.misc import log, PathUtils, env_get
@@ -40,12 +42,18 @@ class CaptureSession:
                  live_monitor: bool = False,
                  is_calibration: bool = False,
                  calibration_pattern: Optional[str] = None,
+                 board_square_size_cm: Optional[float] = None,
+                 live_staging: bool = False,
                  **session_metadata):
         self.system = system
         self.use_nas = system.use_nas
         self.live_monitor = live_monitor
+        self.live_staging = live_staging and system.store_using_h5
+        self.stagers: List[LiveStager] = []
+        self.staging_termination_event = Event()
         self.is_calibration = is_calibration
         self.calibration_pattern = calibration_pattern
+        self.board_square_size_cm = board_square_size_cm
         self.monitor_thread: Optional[threading.Thread] = None
         if session_metadata is not None:
             self.session_metadata = session_metadata
@@ -65,6 +73,7 @@ class CaptureSession:
             live_monitor=self.live_monitor,
             is_calibration=self.is_calibration,
             calibration_pattern=self.calibration_pattern,
+            board_square_size_cm=self.board_square_size_cm,
             session_metadata=self.session_metadata
         )
 
@@ -92,9 +101,47 @@ class CaptureSession:
             self.session_metadata['start_time'] = datetime.now()
             self.system.start()
             if self.live_monitor:
-                self.system.start_monitor()
+                self.system.start_monitor(calibration_pattern=self.calibration_pattern if self.is_calibration else None)
             if self.use_nas:
                 self.system.start_nas_uploader()
+            if self.live_staging:
+                self.start_live_staging()
+
+    def start_live_staging(self):
+        """
+        Stage the capture into the CaptureStudio cache while recording, split over a few low-priority workers. The cache
+        folder is the one ``SyncedSession.from_capture`` uses, so ``capture.submit`` finds the cameras already staged.
+        """
+        cam_names = [c.cam_name for c in self.system.consumers]
+        num_workers = max(1, min(len(cam_names), (os.cpu_count() or 8) // 8))
+        cache_root = SyncedSession.local_cache_path(self.system.fs.get_root())
+        self.stagers = [
+            LiveStager(
+                capture_root=self.system.fs.get_root(),
+                cam_names=cam_names[i::num_workers],
+                cache_root=cache_root,
+                buffers=self.system.video_buffers[:len(cam_names)],
+                termination_event=self.staging_termination_event,
+            )
+            for i in range(num_workers)
+        ]
+        for stager in self.stagers:
+            stager.start()
+        log(f'Live staging into {cache_root} with {num_workers} workers', 'info')
+
+    def finish_live_staging(self, timeout: float = 600.0):
+        """Let the live stagers stage the last batches and finalize their cameras, after storage has stopped."""
+        if not self.stagers:
+            return
+        log('Finishing live staging...', 'info')
+        self.staging_termination_event.set()
+        deadline = time.monotonic() + timeout
+        for stager in self.stagers:
+            stager.join(timeout=max(0.0, deadline - time.monotonic()))
+            if stager.is_alive():
+                log(f'Live staging of {stager.cam_names} did not finish in time; capture.submit will finish it.', 'warning')
+                stager.terminate()
+        self.stagers.clear()
 
     # noinspection PyUnresolvedReferences
     def stop(self):
@@ -124,6 +171,7 @@ class CaptureSession:
                 self._save_session_metadata()
             finally:
                 self.system.stop()
+                self.finish_live_staging()
 
     def _save_session_metadata(self):
         """Save session metadata to JSON file"""
@@ -140,7 +188,7 @@ class CaptureSession:
             else:
                 self.system.nas_uploader.nas_fss.upload_file(self.system.nas_uploader.nas_root, str(self.system.fs.get_root() / 'session_metadata.json'),
                                                              overwrite=False, create_parents=True, progress_bar=False)
-            log(f'Uploaded session metadata to NAS', 'debug')
+            log('Uploaded session metadata to NAS', 'debug')
 
     @classmethod
     def capture_path(cls, session_name: str) -> Path:
@@ -282,184 +330,158 @@ class CaptureSession:
         return cluster_records  # {<cam_idx_int>: (<color_path>, <depth_path>)}
 
     # noinspection PyUnresolvedReferences
-    @staticmethod
-    def generate_session_videos(session_path: Path, start_frame_from_end=-1, total_frames: int = -1):
-        log(f"Processing capture session: {session_path}", 'info')
-        with open(session_path / 'session_metadata.json', 'r') as fp:
-            session_state = json.load(fp)
-        session_restored = CaptureSession.from_state(session_state)
-        capture_system_restored = session_restored.system
-        datasets = session_restored.load_session(capture_system_restored.fs.get_root(), mode='hdf5' if capture_system_restored.store_using_h5 else 'raw', fps_synced=capture_system_restored.sync_color_fps_to_depth)
-        log(f"Loaded {sum(len(_) for _ in datasets)} frames from capture session", 'debug')
-
-        # =-----------------------------------------------------------------------------------------------------------------#
-        # = 1. Generate multi-view videos from captured data
-        # =---------------------------------------------------------------------------------------------------------------=#
-        if not (capture_system_restored.fs.get_root() / 'vis_color.mp4').exists() or not (capture_system_restored.fs.get_root() / 'vis_depth.mp4').exists():
-            color_resizer_ = partial(cv2.resize, dsize=(960, 540), interpolation=cv2.INTER_LINEAR)
-            depth_resizer_ = partial(cv2.resize, dsize=tuple([_ // 2 for _ in capture_system_restored.depth_resolution]), interpolation=cv2.INTER_LINEAR)
-            multi_dataset_ = MultiCamDataset(datasets, common_point='at_end')
-            depth_colormap = cm.jet
-            color_video_writer = None
-            depth_video_writer = None
-            for i, (colors_t_, _, depths_t_, _) in tqdm(enumerate(multi_dataset_), total=len(multi_dataset_), desc='Generating video'):
-                color_frame = CaptureSession.make_grid_numpy([color_resizer_(color_t_) for color_t_ in colors_t_], nrow=3, padding=2)[2:-2, 2:-2, ...]
-                if color_video_writer is None:
-                    color_video_writer = cv2.VideoWriter(str(capture_system_restored.fs.get_root() / 'vis_color.mp4'), cv2.VideoWriter_fourcc(*'mp4v'), capture_system_restored.color_fps, (color_frame.shape[1], color_frame.shape[0]))
-                color_video_writer.write(color_frame)
-                if capture_system_restored.depth_fps == 15 and capture_system_restored.color_fps == 30 and i % 2 == 1:
-                    continue
-                depth_frame = (CaptureSession.make_grid_numpy([depth_resizer_(np.clip(depth_ti_, 0, 5_000)) for depth_ti_ in depths_t_], nrow=3, padding=2)[2:-2, 2:-2, ...].astype(np.float32) / 5_000)[..., 0]
-                if depth_video_writer is None:
-                    depth_video_writer = cv2.VideoWriter(str(capture_system_restored.fs.get_root() / 'vis_depth.mp4'), cv2.VideoWriter_fourcc(*'mp4v'), capture_system_restored.depth_fps, (depth_frame.shape[1], depth_frame.shape[0]))
-                depth_video_writer.write((depth_colormap((depth_frame * 255).astype(np.uint8)) * 255)[..., :3].astype(np.uint8))
-                if 0 < total_frames <= i:
-                    break
-            color_video_writer.release()
-            log(f"Saved multi-view color video to {capture_system_restored.fs.get_root() / 'vis_color.mp4'}", 'debug')
-            depth_video_writer.release()
-            log(f"Saved multi-view depth video to {capture_system_restored.fs.get_root() / 'vis_depth.mp4'}", 'debug')
-            if capture_system_restored.nas_uploader is not None and capture_system_restored.nas_uploader.nas_fs is not None:
-                if isinstance(capture_system_restored.nas_uploader.nas_fs, LocalFilesystem):
-                    capture_system_restored.nas_uploader.nas_fs.store(str(capture_system_restored.fs.get_root() / 'vis_color.mp4'),
-                                                                      str(capture_system_restored.fs.get_root() / 'vis_color.mp4').replace(str(capture_system_restored.nas_uploader.local_root),
-                                                                                                                                           str(capture_system_restored.nas_uploader.nas_root)))
-                    capture_system_restored.nas_uploader.nas_fs.store(str(capture_system_restored.fs.get_root() / 'vis_depth.mp4'),
-                                                                      str(capture_system_restored.fs.get_root() / 'vis_depth.mp4').replace(str(capture_system_restored.nas_uploader.local_root),
-                                                                                                                                           str(capture_system_restored.nas_uploader.nas_root)))
-                else:
-                    capture_system_restored.nas_uploader.nas_fss.upload_file(capture_system_restored.nas_uploader.nas_root, str(capture_system_restored.fs.get_root() / 'vis_color.mp4'), overwrite=False, create_parents=False, progress_bar=False)
-                    capture_system_restored.nas_uploader.nas_fss.upload_file(capture_system_restored.nas_uploader.nas_root, str(capture_system_restored.fs.get_root() / 'vis_depth.mp4'), overwrite=False, create_parents=False, progress_bar=False)
-                log(f"Uploaded capture videos to NAS", 'debug')
-            log(f"Multi-view videos were generated and stored", 'info')
-
-        # =-----------------------------------------------------------------------------------------------------------------#
-        # = 2. Calibrate cameras using Caliscope
-        # =---------------------------------------------------------------------------------------------------------------=#
-        if session_restored.is_calibration:
-            # Load camera profiles
-            session_metadata = session_restored.session_metadata
-            sn2phy = {capture_system_restored.config[k]['serial_number']: capture_system_restored.config[k]['physical_index'] for k in session_metadata['cam_profiles'].keys()}
-            phy2sn = {v: k for k, v in sn2phy.items()}
-            cam_profiles = {capture_system_restored.config[k]['physical_index']: v['color'] for k, v in session_metadata['cam_profiles'].items()}
-            cam_idx_s1 = {physical_idx: (i + 1) for i, physical_idx in enumerate(sorted([k for k in cam_profiles.keys()], key=lambda x: int(x)))}
-            # Generate caliscope configuration file
-            if not (capture_system_restored.fs.get_root() / 'caliscope' / 'config.toml').exists():
-                import toml
-
-                # Load charuco profile
-                with open(PathUtils.resources_path() / 'calibration_patterns' / session_restored.calibration_pattern / 'charuco_info.json', 'r') as fp:
-                    charuco_profile = json.load(fp)
-                # Generate config file using intrinsic and distortion parameters
-                cd = {
-                    f'cam_{cam_idx_s1[cam_idx]}': dict(
-                        port=cam_idx_s1[cam_idx],
-                        physical_index=cam_idx,
-                        serial_number=phy2sn[cam_idx],
-                        rotation_count=0,
-                        error=0.01,
-                        translation="null",
-                        rotation="null",
-                        exposure="null",
-                        grid_count=20,
-                        size=(cam_profile['width'], cam_profile['height']),
-                        matrix=[[cam_profile['intrinsic']['fx'], 0.0, cam_profile['intrinsic']['cx']], [0.0, cam_profile['intrinsic']['fy'], cam_profile['intrinsic']['cy']], [0.0, 0.0, 1.0]],
-                        distortions=[cam_profile['distortion']['k1'], cam_profile['distortion']['k2'], cam_profile['distortion']['p1'], cam_profile['distortion']['p2'], cam_profile['distortion']['k3']],
-                    )
-                    for cam_idx, cam_profile in cam_profiles.items()
-                }
-                capture_system_restored.fs.mkdir('caliscope')
-                with open(capture_system_restored.fs.get_root() / 'caliscope' / 'config.toml', 'w') as fp:
-                    toml.dump(
-                        dict(
-                            camera_count=len(cam_profiles),
-                            creation_date=datetime.now().isoformat(),
-                            save_tracked_points_video=True,
-                            **OrderedDict(sorted(cd.items(), key=lambda x: int(x[0].split('_')[1]))),
-                            charuco=charuco_profile,
-                        ),
-                        fp
-                    )
-                log(f"Caliscope configuration file generated", 'debug')
-                if capture_system_restored.nas_uploader is not None and capture_system_restored.nas_uploader.nas_fs is not None:
-                    if isinstance(capture_system_restored.nas_uploader.nas_fs, LocalFilesystem):
-                        capture_system_restored.nas_uploader.nas_fs.mkdir('caliscope')
-                        capture_system_restored.nas_uploader.nas_fs.store(str(capture_system_restored.fs.get_root() / 'caliscope' / 'config.toml'),
-                                                                          str(capture_system_restored.fs.get_root() / 'caliscope' / 'config.toml').replace(str(capture_system_restored.nas_uploader.local_root),
-                                                                                                                                                           str(capture_system_restored.nas_uploader.nas_root)))
-                    else:
-                        capture_system_restored.nas_uploader.nas_fss.upload_file(capture_system_restored.nas_uploader.nas_root, str(capture_system_restored.fs.get_root() / 'caliscope' / 'config.toml'),
-                                                                                 overwrite=False, create_parents=True, progress_bar=False)
-                    log(f'Uploaded caliscope configuration to NAS', 'debug')
-            # Generate extrinsic videos
-            if not all((capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'extrinsic' / f'port_{cam_idx_s1[cam_idx]}.mp4').exists() for cam_idx in cam_profiles.keys()):
-                extrinsic_video_root = capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'extrinsic'
-                extrinsic_video_root.mkdir(parents=True, exist_ok=True)
-                intrinsic_video_root = capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'intrinsic'
-                intrinsic_video_root.mkdir(parents=True, exist_ok=True)
-                multi_dataset_ = MultiCamDataset(datasets, common_point='at_end')
-                for dataset_i, (dataset_, start_idx_i) in enumerate(zip(datasets, multi_dataset_.start_idx_per_dataset)):
-                    sn_i = dataset_.cam_name.split(' ')[-1].replace('(', '').replace(')', '')
-                    phy_idx = sn2phy[sn_i]
-                    port_idx = cam_idx_s1[phy_idx]
-                    video_writer = cv2.VideoWriter(str(extrinsic_video_root / f'port_{port_idx}.mp4'), cv2.VideoWriter_fourcc(*'mp4v'), cam_profiles[phy_idx]['fps'], (cam_profiles[phy_idx]['width'], cam_profiles[phy_idx]['height']))
-                    # for color_t_ in tqdm(range(start_idx_i, len(dataset_)), desc=f'Generating calibration videos for CAM {phy_idx:03d} (port={port_idx})'):
-                    for color_t_ in tqdm(range(start_idx_i + (len(dataset_) - 1) - start_frame_from_end, start_idx_i + (len(dataset_) - 1) - start_frame_from_end + total_frames), desc=f'Generating calibration videos for CAM {phy_idx:03d} (port={port_idx})'):
-                        color_torch = dataset_[color_t_][0]  # (3, H, W)
-                        video_writer.write(color_torch.permute(1, 2, 0).numpy() if isinstance(color_torch, torch.Tensor) else color_torch)
-                    video_writer.release()
-                    shutil.copy(extrinsic_video_root / f'port_{port_idx}.mp4', intrinsic_video_root / f'port_{port_idx}.mp4')
-                    log(f'Generated calibration videos for CAM {phy_idx:03d}', 'debug')
-                    if capture_system_restored.nas_uploader is not None and capture_system_restored.nas_uploader.nas_fs is not None:
-                        if isinstance(capture_system_restored.nas_uploader.nas_fs, LocalFilesystem):
-                            capture_system_restored.nas_uploader.nas_fs.mkdir('caliscope/calibration')
-                            capture_system_restored.nas_uploader.nas_fs.mkdir('caliscope/calibration/extrinsic')
-                            capture_system_restored.nas_uploader.nas_fs.store(str(capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'extrinsic' / f'port_{port_idx}.mp4'),
-                                                                              str(capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'extrinsic' / f'port_{port_idx}.mp4').replace(
-                                                                                  str(capture_system_restored.nas_uploader.local_root),
-                                                                                  str(capture_system_restored.nas_uploader.nas_root)))
-                            capture_system_restored.nas_uploader.nas_fs.mkdir('caliscope/calibration/intrinsic')
-                            capture_system_restored.nas_uploader.nas_fs.store(str(capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'intrinsic' / f'port_{port_idx}.mp4'),
-                                                                              str(capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'intrinsic' / f'port_{port_idx}.mp4').replace(
-                                                                                  str(capture_system_restored.nas_uploader.local_root),
-                                                                                  str(capture_system_restored.nas_uploader.nas_root)))
-                        else:
-                            capture_system_restored.nas_uploader.nas_fss.upload_file(capture_system_restored.nas_uploader.nas_root,
-                                                                                     str(capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'extrinsic' / f'port_{port_idx}.mp4'),
-                                                                                     overwrite=False, create_parents=True, progress_bar=False)
-                            capture_system_restored.nas_uploader.nas_fss.upload_file(capture_system_restored.nas_uploader.nas_root,
-                                                                                     str(capture_system_restored.fs.get_root() / 'caliscope' / 'calibration' / 'intrinsic' / f'port_{port_idx}.mp4'),
-                                                                                     overwrite=False, create_parents=True, progress_bar=False)
-                        log(f'Uploaded caliscope extrinsic videos to NAS', 'debug')
-        log(f"Capture session completed successfully", 'info')
 
 
 class SyncedSession:
-    def __init__(self, session_name: str, excel_sheet: str = 'Apr_May 2025', excel_file_path: Union[str, Path] = 'Capture Sessions.xls'):
-        self.session_name = session_name
-        # Open excel to find the session metadata
-        self.excel_sheet = excel_sheet
-        self.excel_file_path = Path(excel_file_path)
-        self.excel_data = ExcelUtils.get_session_data(session_name, sheet=self.excel_sheet, excel_file_path=self.excel_file_path)
-        self.orbbec_id = self.excel_data['Session ID']
+    """
+    Builds the Celery processing pipeline (download, synchronize, calibrate, preprocess, reconstruct) of one capture.
 
-        self.nas_root = PathUtils.nas_path() / f'Captures_{excel_sheet.replace(" ", "_")}'
-        self.nas_path = self.nas_root / 'Orbbec_Fempto_Bolt' / self.orbbec_id
-        assert self.nas_path.exists(), f"NAS path {self.nas_path} does not exist. Please check the session name and NAS configuration."
+    A session is normally looked up by name in the capture workbook and read from the NAS. Use
+    :meth:`SyncedSession.from_capture` to process a capture folder on the local disk instead.
+
+    Parameters
+    ----------
+    session_name : str
+        Session name, as in the capture workbook.
+    excel_sheet : str, optional
+        Workbook sheet the session belongs to. It also names the NAS and cache folders (``Captures_<sheet>``).
+    excel_file_path : Union[str, Path], optional
+        Path to the capture workbook.
+    capture_path : Union[str, Path], optional
+        Local capture folder (``out/Captures/<capture>``). When given, the workbook and the NAS are not used.
+    """
+
+    LOCAL_CAPTURES_DIR = 'Captures_Local'
+
+    def __init__(self, session_name: str, excel_sheet: str = 'Apr_May 2025', excel_file_path: Optional[Union[str, Path]] = 'Capture Sessions.xls', capture_path: Optional[Union[str, Path]] = None):
+        self.session_name = session_name
+        self.excel_sheet = excel_sheet
+        self.excel_file_path = Path(excel_file_path) if excel_file_path is not None else None
+        self.is_local = capture_path is not None
+        if self.is_local:
+            capture_path = Path(capture_path).absolute()
+            assert (capture_path / 'session_metadata.json').is_file(), f"{capture_path} is not a capture folder (session_metadata.json is missing)."
+            self.orbbec_id = capture_path.name
+            self.nas_root = self.nas_cache_root = capture_path.parent
+            self.nas_path = capture_path
+            self.excel_data = self._session_row_from_metadata()
+            captures_dir = self.LOCAL_CAPTURES_DIR
+        else:
+            self.excel_data = ExcelUtils.get_session_data(session_name, sheet=self.excel_sheet, excel_file_path=self.excel_file_path)
+            self.orbbec_id = self.excel_data['Session ID']
+            captures_dir = f'Captures_{excel_sheet.replace(" ", "_")}'
+            self.nas_root = PathUtils.nas_path() / captures_dir
+            self.nas_path = self.nas_root / 'Orbbec_Fempto_Bolt' / self.orbbec_id
+            self.nas_cache_root = PathUtils.nas_cache_path() / captures_dir
+        assert self.nas_path.exists(), f"Capture path {self.nas_path} does not exist. Please check the session name and NAS configuration."
         self.nas_storage_type = 'raw' if (self.nas_path / 'raw_color').exists() else 'h5'
 
-        self.nas_cache_root = PathUtils.nas_cache_path() / f'Captures_{excel_sheet.replace(" ", "_")}'
         self.nas_cache_storage_type = env_get('NAS_CACHE_STORE_AS', 'h5')
         assert self.nas_cache_storage_type == 'h5', f"Only 'h5' storage type is supported for NAS_CACHE. Selected type: {self.nas_cache_storage_type}."
 
-        self.capturestudio_cache_root = PathUtils.capturestudio_cache_path() / f'Captures_{excel_sheet.replace(" ", "_")}'
+        self.capturestudio_cache_root = PathUtils.capturestudio_cache_path() / captures_dir
         self.capturestudio_cache_path = self.capturestudio_cache_root / self.session_name
         self.capturestudio_cache_storage_type = env_get('CAPTURESTUDIO_CACHE_STORE_AS', 'raw')
         assert self.capturestudio_cache_storage_type == 'raw', f"Only 'raw' storage type is supported for CAPTURESTUDIO_CACHE. Selected type: {self.capturestudio_cache_storage_type}."
 
-        # create empty pipeline
         self._pipeline = Pipeline(stages=[])
         self._celery_pipeline: Optional[chain] = None
+
+    @classmethod
+    def local_cache_path(cls, capture_path: Union[str, Path], session_name: Optional[str] = None) -> Path:
+        """
+        CaptureStudio cache folder of a local capture.
+
+        Parameters
+        ----------
+        capture_path : Union[str, Path]
+            The capture folder.
+        session_name : str, optional
+            Name of the session in the cache. Defaults to the capture folder name.
+
+        Returns
+        -------
+        Path
+            e.g. $CAPTURESTUDIO_CACHE/Captures_Local/<capture folder name>.
+        """
+        return PathUtils.capturestudio_cache_path() / cls.LOCAL_CAPTURES_DIR / (session_name or Path(capture_path).name)
+
+    @classmethod
+    def from_capture(cls, capture_path: Union[str, Path], session_name: Optional[str] = None) -> 'SyncedSession':
+        """
+        Process a capture folder straight from the local disk, without the NAS or the capture workbook.
+
+        Parameters
+        ----------
+        capture_path : Union[str, Path]
+            Capture folder written by ``capture/session.py``, e.g. ``out/Captures/l5_d5_c5_synced_@10_12_2026_10_00_00``.
+        session_name : str, optional
+            Name of the session in the CaptureStudio cache. Defaults to the capture folder name.
+
+        Returns
+        -------
+        SyncedSession
+        """
+        return cls(session_name=session_name or Path(capture_path).name, excel_sheet=cls.LOCAL_CAPTURES_DIR, excel_file_path=None, capture_path=capture_path)
+
+    @property
+    def session_metadata(self) -> dict:
+        if not hasattr(self, '_session_metadata'):
+            with open(self.nas_path / 'session_metadata.json', 'r') as f:
+                self._session_metadata = json.load(f)
+        return self._session_metadata
+
+    def _session_row_from_metadata(self):
+        """
+        Workbook row equivalent of a local capture, built from its ``session_metadata.json``.
+
+        Returns
+        -------
+        pd.Series
+            The workbook columns the pipeline reads: Session Name, Session ID, Subject and Color FPS.
+        """
+        import pandas as pd
+        metadata = self.session_metadata
+        return pd.Series({
+            'Session Name': self.session_name,
+            'Session ID': self.orbbec_id,
+            'Subject': metadata['session_metadata'].get('performer_name') or self.session_name,
+            'Color FPS': metadata['system'].get('color_fps') or 30,
+        })
+
+    @property
+    def nas_cam_folders(self) -> List[Path]:
+        """
+        Camera folders of the capture (``"<index> (<serial>)"``), sorted by camera index.
+
+        Returns
+        -------
+        List[Path]
+        """
+        root = self.nas_path if self.nas_storage_type == 'h5' else self.nas_path / 'raw_color'
+        return sorted([item for item in root.iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
+                      key=lambda x: int(x.name.split(' ', 1)[0]))
+
+    def cam_has_depth(self, nas_cam_name: str) -> bool:
+        """
+        Whether a camera recorded depth. This is read from the capture's camera profiles, so it is known before the
+        camera is staged in the CaptureStudio cache.
+
+        Parameters
+        ----------
+        nas_cam_name : str
+            Camera folder name, e.g. "001 (CL8K14100HK)".
+
+        Returns
+        -------
+        bool
+        """
+        serial = nas_cam_name.split(' ', 1)[1].strip('() ')
+        cam_profiles = self.session_metadata.get('session_metadata', {}).get('cam_profiles', {})
+        if serial in cam_profiles:
+            return 'depth' in cam_profiles[serial]
+        depth_dir = self.capturestudio_cache_path / 'orbbec' / f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}' / 'depth'
+        return depth_dir.exists() and any(depth_dir.iterdir())
 
     def download_from_nas(self, force: bool = False) -> 'SyncedSession':
         """
@@ -476,8 +498,7 @@ class SyncedSession:
             self.nas_cache_root.mkdir(parents=True, exist_ok=True)
 
         # Get all cameras
-        nas_cam_folders = sorted([item for item in (self.nas_path if self.nas_storage_type == 'h5' else (self.nas_path / 'raw_color')).iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
-                                 key=lambda x: int(x.name.split(' ', 1)[0]))
+        nas_cam_folders = self.nas_cam_folders
         if not nas_cam_folders:
             raise FileNotFoundError(f"No camera folders found for session {self.session_name} at {self.nas_path}")
 
@@ -485,9 +506,15 @@ class SyncedSession:
         session_metadata_file_nas_cache = self.nas_cache_root / 'Orbbec_Fempto_Bolt' / self.orbbec_id / 'session_metadata.json'
         if not session_metadata_file_nas.is_file():
             raise FileNotFoundError(f"Capture metadata not found: {session_metadata_file_nas}")
-        if force or not session_metadata_file_nas_cache.exists():
+        if not self.is_local and (force or not session_metadata_file_nas_cache.exists()):
             session_metadata_file_nas_cache.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(session_metadata_file_nas, session_metadata_file_nas_cache)
+
+        live_staged_path = self.local_cache_path(self.nas_path)
+        if self.is_local and live_staged_path != self.capturestudio_cache_path and live_staged_path.is_dir() and not self.capturestudio_cache_path.exists():
+            self.capturestudio_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(live_staged_path, self.capturestudio_cache_path)
+            log(f"[{self.session_name}::download_from_nas] Using the frames staged during capture from {live_staged_path}", 'info')
 
         # Per-cam download worker
         download_tasks = []
@@ -495,8 +522,8 @@ class SyncedSession:
             nas_cam_name = nas_cam_folder.name
             cc_cam_name = f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}'
 
-            cc_path = self.capturestudio_cache_path / 'orbbec' / cc_cam_name
-            if cc_path.exists() and (cc_path / 'color').exists() and not force:
+            already_staged = staged_marker(self.capturestudio_cache_path, nas_cam_name).exists() or any((self.capturestudio_cache_path / 'orbbec' / cc_cam_name / 'color').glob('*.jpg'))
+            if already_staged and not force:
                 log(f"[{self.session_name}::download_from_nas] Camera {cc_cam_name} already exists in {self.capturestudio_cache_path}. Skipping download.", 'debug')
                 continue
 
@@ -509,6 +536,7 @@ class SyncedSession:
                         cam_name=nas_cam_name,
                         capturestudio_cache_root=str(self.capturestudio_cache_path),
                         nas_cache_root=str(self.nas_cache_root),
+                        force=force,
                     )
                 )
             )
@@ -557,7 +585,7 @@ class SyncedSession:
             should_generate_multiview_videos = local_should_generate_multiview_videos
 
             if not should_sync and not should_generate_multiview_videos and not force:
-                log(f"All cameras are synchronized and videos generated. Skipping synchronization.", 'info')
+                log("All cameras are synchronized and videos generated. Skipping synchronization.", 'info')
                 return self
 
         multiview_video_generation_tasks = GroupSpec(
@@ -589,7 +617,7 @@ class SyncedSession:
                     kwargs=dict(
                         capturestudio_cache_root=str(self.capturestudio_cache_path),
                         excel_sheet=self.excel_sheet,
-                        excel_file_path=str(self.excel_file_path),
+                        excel_file_path=str(self.excel_file_path) if self.excel_file_path is not None else None,
                     )
                 )
             )
@@ -614,9 +642,8 @@ class SyncedSession:
         self._pipeline.stages.append(sync_stage)
         return self
 
-    def calibrate(self, calibration_method: Literal['Caliscope', 'MultiCamCalib', 'HSLU'], start_offset: int = 0, total_frames: int = -1, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None) -> 'SyncedSession':
-        nas_cam_folders = sorted([item for item in (self.nas_path if self.nas_storage_type == 'h5' else (self.nas_path / 'raw_color')).iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
-                                 key=lambda x: int(x.name.split(' ', 1)[0]))
+    def calibrate(self, calibration_method: Literal['Caliscope', 'MultiCamCalib', 'HSLU'], start_offset: int = 0, total_frames: int = -1, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None) -> 'SyncedSession':
+        nas_cam_folders = self.nas_cam_folders
         if calibration_method == 'Caliscope':
             video_generation_tasks = [
                 TaskSpec(
@@ -636,7 +663,8 @@ class SyncedSession:
                 name='calibration.generate_caliscope_config',
                 kwargs=dict(
                     capturestudio_cache_root=str(self.capturestudio_cache_path),
-                    rotate=rotate
+                    rotate=rotate,
+                    board_square_size_cm=board_square_size_cm,
                 )
             )
             calibration_tasks = GroupSpec(
@@ -651,8 +679,7 @@ class SyncedSession:
             self._pipeline.stages.append(calibration_stage)
 
         elif calibration_method.upper() == 'HSLU':
-            nas_cam_folders = sorted([item for item in (self.nas_path if self.nas_storage_type == 'h5' else (self.nas_path / 'raw_color')).iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
-                                     key=lambda x: int(x.name.split(' ', 1)[0]))
+            nas_cam_folders = self.nas_cam_folders
             all_cam_tasks = []
             all_corner_3d_dirs = []
             for nas_cam_folder in nas_cam_folders:
@@ -660,7 +687,7 @@ class SyncedSession:
                 cc_cam_name = f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}'
                 cam_dir = self.capturestudio_cache_path / 'orbbec' / cc_cam_name
 
-                has_depth = (cam_dir / 'depth').exists() and (len(list((cam_dir / 'depth').glob('*.npy'))) > 0 or len(list((cam_dir / 'depth').glob('*.png'))) > 0)
+                has_depth = self.cam_has_depth(nas_cam_name)
                 assert has_depth, 'For our calibration method to work all cameras need to record depth! Stay tuned for updates to support mixed recording modes.'
                 header = GroupSpec(
                     parts=[
@@ -682,6 +709,7 @@ class SyncedSession:
                                 session_metadata_path=str(self.capturestudio_cache_path / 'orbbec' / 'session_metadata.json'),
                                 out_dir=str(cam_dir / 'color_corners'),
                                 total_detections=-1,
+                                board_square_size_cm=board_square_size_cm,
                             )
                         )
                     ]
@@ -735,8 +763,7 @@ class SyncedSession:
         if rotate is not None:
             assert rotate in ['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'], f"Invalid rotate value: {rotate}. Must be one of '90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'."
 
-        nas_cam_folders = sorted([item for item in (self.nas_path if self.nas_storage_type == 'h5' else (self.nas_path / 'raw_color')).iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
-                                 key=lambda x: int(x.name.split(' ', 1)[0]))
+        nas_cam_folders = self.nas_cam_folders
         all_cam_tasks = []
         for nas_cam_folder in nas_cam_folders:
             nas_cam_name = nas_cam_folder.name
@@ -766,7 +793,7 @@ class SyncedSession:
                 ]
             )
 
-            has_depth = (cam_dir / 'depth').exists() and (len(list((cam_dir / 'depth').glob('*.npy'))) > 0 or len(list((cam_dir / 'depth').glob('*.png'))) > 0)
+            has_depth = self.cam_has_depth(nas_cam_name)
             if has_depth:
                 header = GroupSpec(
                     parts=[
@@ -938,18 +965,11 @@ class SyncedSession:
             self.nas_cache_root.mkdir(parents=True, exist_ok=True)
 
         # Get all cameras
-        nas_cam_folders = sorted([item for item in (self.nas_path if self.nas_storage_type == 'h5' else (self.nas_path / 'raw_color')).iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
-                                 key=lambda x: int(x.name.split(' ', 1)[0]))
+        nas_cam_folders = self.nas_cam_folders
 
         upload_tasks = []
         for nas_cam_folder in nas_cam_folders:
             nas_cam_name = nas_cam_folder.name
-            cc_cam_name = f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}'
-            cc_path = self.capturestudio_cache_path / 'orbbec' / cc_cam_name
-            # if not cc_path.exists():
-            #     log(f"[{self.session_name}::upload_to_nas] Camera {cc_cam_name} already uploaded to {self.nas_path}. Skipping upload.", 'debug')
-            #     continue
-
             upload_tasks.append(
                 TaskSpec(
                     name='upload.upload_to_nas',
@@ -1042,18 +1062,17 @@ class SyncedSession:
 )
 @click.option(
     "--n-depth-cameras",
-    type=click.Choice(["6", "8", "10", "12"]),
-    default="6",
+    type=click.types.STRING,
+    default="all",
     prompt="Number of depth cameras",
     show_default=True,
-    show_choices=True,
     help="Number of depth cameras used in the session.",
 )
 @click.option(
     "--primary-camera",
-    type=click.Choice(["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "freerun"]),
-    default="2",
-    prompt="Primary camera (or freerun)",
+    type=click.Choice(["config", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "freerun"]),
+    default="config",
+    prompt="Primary camera (config: the one in c<N>.json, or freerun)",
     show_default=True,
     show_choices=True,
 )
@@ -1068,11 +1087,19 @@ class SyncedSession:
 )
 @click.option(
     "--calibration-pattern",
-    type=click.Choice(["Charuco", "Checkerboard"], case_sensitive=False),
-    default="Charuco",
-    prompt="Calibration pattern (for calibration runs only)",
+    type=click.Choice(sorted(p.name for p in (PathUtils.resources_path() / 'calibration_patterns').iterdir() if p.is_dir())),
+    default=DEFAULT_CALIBRATION_PATTERN,
+    prompt="Printed board pattern (for calibration runs only)",
     show_default=True,
     show_choices=True,
+)
+@click.option(
+    "--board-square-size-cm",
+    type=click.types.STRING,
+    default="None",
+    prompt="Measured square size of the printed board in cm (required for calibration runs)",
+    show_default=True,
+    help="Side of one chessboard square, measured on the printed board.",
 )
 @click.option(
     "--storage-batch-size",
@@ -1137,17 +1164,33 @@ class SyncedSession:
     prompt="Sony ID",
     show_default=True,
 )
-def ask_session_info(performer_name, performance_index, n_cameras, n_depth_cameras, primary_camera, is_calibration, calibration_pattern, storage_batch_size, buffer_slots, use_h5, color_resolution, color_fps, depth_resolution, depth_fps, sony_id):
+@click.option(
+    "--live-staging/--no-live-staging",
+    default=True,
+    show_default=True,
+    help="Stage the HDF5 batches into the CaptureStudio cache while recording, so processing can start right away.",
+)
+def ask_session_info(performer_name, performance_index, n_cameras, n_depth_cameras, primary_camera, is_calibration, calibration_pattern, board_square_size_cm, storage_batch_size, buffer_slots, use_h5, color_resolution, color_fps, depth_resolution, depth_fps, sony_id, live_staging):
     click.echo("------------------------------------------------------------------------------")
-    click.echo(f"Session Information:")
+    click.echo("Session Information:")
     click.echo(f"Performer's Name: {performer_name}")
     click.echo(f"Performance Index: {performance_index}")
     click.echo(f"Number of Cameras: {n_cameras}")
     click.echo(f"Number of Depth Cameras: {n_depth_cameras}")
     click.echo(f"Primary Camera: {primary_camera}" if primary_camera != "freerun" else "Using FREERUN mode for synchronization")
     click.echo(f"Calibration Run: {is_calibration}")
-    if is_calibration.lower() == "yes":
-        click.echo(f"Calibration Pattern: {calibration_pattern}")
+    is_calibration = is_calibration.lower() == "yes"
+    n_depth_cameras = n_cameras if n_depth_cameras.lower() == "all" else int(n_depth_cameras)
+    if not 0 <= n_depth_cameras <= n_cameras:
+        raise click.ClickException(f"The number of depth cameras must be between 0 and {n_cameras}.")
+    if is_calibration:
+        try:
+            board_square_size_cm = float(board_square_size_cm)
+        except ValueError:
+            board_square_size_cm = -1.0
+        if board_square_size_cm <= 0:
+            raise click.ClickException("Calibration runs need the square size measured on the printed board in cm (--board-square-size-cm).")
+        click.echo(f"Printed Board: {calibration_pattern}, {board_square_size_cm} cm squares")
     click.echo(f"Storage Batch Size: {storage_batch_size}")
     click.echo(f"Shared-memory buffer slots per camera: {buffer_slots}")
     click.echo(f"Store using HDF5: {use_h5}")
@@ -1164,10 +1207,12 @@ def ask_session_info(performer_name, performance_index, n_cameras, n_depth_camer
         performer_name=performer_name,
         performance_index=performance_index,
         num_cameras=n_cameras,
-        n_depth_cameras=int(n_depth_cameras),
-        primary_camera=primary_camera if primary_camera.lower() != "freerun" else None,
-        is_calibration=is_calibration.lower() == "yes",
-        calibration_pattern_type=calibration_pattern.lower(),
+        num_depth_cameras=n_depth_cameras,
+        primary_camera=int(primary_camera) if primary_camera.isdigit() else None,
+        freerun_mode=primary_camera.lower() == "freerun",
+        is_calibration=is_calibration,
+        calibration_pattern=calibration_pattern if is_calibration else None,
+        board_square_size_cm=board_square_size_cm if is_calibration else None,
         storage_batch_size=int(storage_batch_size),
         num_mem_slots=buffer_slots,
         store_using_h5=use_h5.lower() == "yes",
@@ -1177,6 +1222,7 @@ def ask_session_info(performer_name, performance_index, n_cameras, n_depth_camer
         depth_fps=int(depth_fps),
         sync_color_fps_to_depth=int(color_fps) == int(depth_fps),
         sony_id=sony_id if sony_id.lower() != "none" else None,
+        live_staging=live_staging,
     )
 
 
@@ -1185,8 +1231,8 @@ if __name__ == "__main__":
     print('')
     print('------------------------------------------------------------------------------')
     user_info_ = ask_session_info(standalone_mode=False)
-    session_kwargs_ = {k: v for k, v in user_info_.items() if k in ['is_calibration', 'calibration_pattern_type', 'sony_id', 'performer_name', 'performance_index']}
-    system_kwargs_ = {k: v for k, v in user_info_.items() if k not in ['is_calibration', 'calibration_pattern_type']}
+    session_kwargs_ = {k: v for k, v in user_info_.items() if k in ['is_calibration', 'calibration_pattern', 'board_square_size_cm', 'sony_id', 'performer_name', 'performance_index', 'live_staging']}
+    system_kwargs_ = {k: v for k, v in user_info_.items() if k not in ['is_calibration', 'calibration_pattern', 'board_square_size_cm', 'live_staging']}
     print('------------------------------------------------------------------------------')
     # print(f"Session kwargs: {session_kwargs_}")
     # print(f"System kwargs: {system_kwargs_}")
@@ -1219,53 +1265,6 @@ if __name__ == "__main__":
         session_.stop()
         log('Capture stopped successfully', 'info')
 
-    # Load session for post-capture processing
-    log(f"Loading capture session", 'debug')
-    try:
-        CaptureSession.generate_session_videos(capture_system_.fs.get_root(), 100)
-    except Exception as e:
-        log(f"Failed to generate session videos: {e}", 'error', exc_info=e)
-        exit(1)
+    log(f'Capture saved at: {capture_system_.fs.get_root()}', 'info')
+    log(f'Process it with: PYTHONPATH=src python -m capture.submit --capture-path "{capture_system_.fs.get_root()}"' + (' --calibrate HSLU' if session_.is_calibration else ''), 'info')
     exit(0)
-
-    # #------------------------------------------------------------------------------------------------------------#
-    # # Generate videos from all captures
-    # # -----------------------------------------------------------------------------------------------------------#
-
-    # sp = Path(r'C:\Users\Thanos\PycharmProjects\capturestudio\out\Captures\l12_d6_s2x2_c12_synced_225_@02_05_2025_14_39_38')
-    # CaptureSession.generate_session_videos(sp, start_frame_from_end=1939, total_frames=1537)
-
-    sp = Path(r'C:\Users\Thanos\PycharmProjects\capturestudio\out\Captures\l12_d6_s2x2_c12_synced_225_@02_05_2025_15_33_51')
-    CaptureSession.generate_session_videos(sp, start_frame_from_end=2468, total_frames=2102)
-
-    # sp = Path(r'C:\Users\Thanos\PycharmProjects\capturestudio\out\Captures\l12_d6_s2x2_c12_synced_225_@01_05_2025_16_50_51')
-    # CaptureSession.generate_session_videos(sp, start_frame_from_end=4598, total_frames=2099)
-
-    # for sp in (PathUtils.out_path() / 'Captures').glob('l12_d6_s2x2_c12_synced_225_@05_05_2025_14_38_2*'):
-    #     if not sp.is_dir() or not (sp / 'session_metadata.json').exists():
-    #         continue
-    #     CaptureSession.generate_session_videos(sp, total_frames=300)
-
-    # ------------------------------------------------------------------------------------------------------------#
-    # Access captured data
-    # -----------------------------------------------------------------------------------------------------------#
-    """
-    Here is a sample code snippet to access the captured data:
-
-    ```
-    capture_path = Path('<path_to_capture_session>')
-    log(f"Processing capture session: {capture_path}", 'info')
-    with open(capture_path / 'session_metadata.json', 'r') as fp:
-        session_state = json.load(fp)
-    session_restored = CaptureSession.from_state(session_state)
-    capture_system_restored = session_restored.system
-    datasets = session_restored.load_session(capture_system_restored.fs.get_root(), mode='hdf5' if capture_system_restored.store_using_h5 else 'raw', fps_synced=capture_system_restored.color_fps == capture_system_restored.depth_fps)
-    multi_dataset = MultiCamDataset(datasets, common_point='at_end')
-    for colors_t, depths_t, color_tss, depth_tss in multi_dataset:
-        # colors_t: (N, C, H, W) 
-        # depths_t: (N, Hd, Wd) 
-        # color_tss: (N,)
-        # depth_tss: (N,)
-        pass
-    ```
-    """

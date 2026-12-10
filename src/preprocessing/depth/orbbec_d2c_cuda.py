@@ -196,29 +196,15 @@ def remove_distortion_vectorized(disto: OBCameraDistortion, xy_distorted: np.nda
 
 def _load_extension():
     """Import installed extension, or optionally JIT-build it from local sources."""
-    import os
-    from torch.utils.cpp_extension import load
-    from utils.misc import PathUtils, env_get
-
-    # Compile and load the CUDA extension
-    if env_get('CC', None) is not None:
-        os.environ["CC"] = env_get('CC')
-    if env_get('CXX', None) is not None:
-        os.environ["CXX"] = env_get('CXX')
-    if env_get('CUDA_INCLUDE_PATH', None) is not None:
-        extra_include_paths = [env_get('CUDA_INCLUDE_PATH')]
-    else:
-        extra_include_paths = []
-    # Compile and load the CUDA extension with the new filenames
-    return load(
+    from utils.misc import PathUtils, load_torch_extension
+    return load_torch_extension(
         name="orbbec_d2c_cuda_jit",
         sources=[
-            str(PathUtils.torch_extension_path('orbbec_d2c') / "d2c.cpp"),
-            str(PathUtils.torch_extension_path('orbbec_d2c') / "d2c_kernel.cu"),
+            PathUtils.torch_extension_path('orbbec_d2c') / "d2c.cpp",
+            PathUtils.torch_extension_path('orbbec_d2c') / "d2c_kernel.cu",
         ],
         extra_cflags=["-O3", '-std=c++17'],
         extra_cuda_cflags=["-O3", '--use_fast_math'],
-        extra_include_paths=extra_include_paths,
     )
 
 

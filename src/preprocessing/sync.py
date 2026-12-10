@@ -4,13 +4,13 @@ from datetime import datetime
 from pathlib import Path
 
 import pandas as pd
-from typing import Dict, Tuple, Any, List
+from typing import Dict, Tuple, Any, List, Optional
 
 from utils.misc import PathUtils, log
 from utils.sync import SyncUtils
 
 
-def synchronize_frames_for_session(session_root: str, excel_sheet: str = 'Apr_May 2025', excel_file_path: str = 'Capture Sessions.xls'):
+def synchronize_frames_for_session(session_root: str, excel_sheet: str = 'Apr_May 2025', excel_file_path: Optional[str] = 'Capture Sessions.xls'):
     """
     Synchronize frames for a session based on the timestamps found in the frame filenames or external flash sync signal.
 
@@ -21,7 +21,9 @@ def synchronize_frames_for_session(session_root: str, excel_sheet: str = 'Apr_Ma
     excel_sheet: str, optional
         Name of the Excel sheet containing the session data (default: 'Apr_May 2025').
     excel_file_path: str, optional
-        Path to the Excel file containing the session data (default: 'Capture Sessions.xls').
+        Path to the Excel file containing the session data (default: 'Capture Sessions.xls'). The workbook is only read
+        when timestamp-based synchronization fails, to look up the clap frames. Pass None for captures that have no
+        workbook entry.
     """
     session_root = Path(session_root)
     # os-sync all dirs (push all pending changes to disk)
@@ -38,7 +40,8 @@ def synchronize_frames_for_session(session_root: str, excel_sheet: str = 'Apr_Ma
         log(f"Timestamp-based synchronization successful for session {session_root.name}", 'debug')
     except RuntimeError as e:
         log(f"Timestamp-based synchronization failed for session {session_root.name}: {e}", 'error')
-        # Synchronize frames based on the flash sync signal
+        if excel_file_path is None:
+            raise RuntimeError(f"Timestamp-based synchronization failed for session {session_root.name} and there is no capture workbook entry to fall back to clap-based synchronization.") from e
         from utils.excel import ExcelUtils
         row = ExcelUtils.get_session_data(session_root.name, sheet=excel_sheet, excel_file_path=excel_file_path)
         try:

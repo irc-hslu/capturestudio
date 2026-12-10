@@ -6,7 +6,6 @@
   "dictionary": "DICT_4X4_50",
   "units": "cm",
   "aruco_scale": 0.7368,
-  "square_size_override_cm": 9.5,
   "inverted": false,
   "legacy_pattern": false
 }

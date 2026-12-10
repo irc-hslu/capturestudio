@@ -1,11 +1,11 @@
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Optional
 
 from tasks import app, AutoRetryTask
 
 
 @app.task(name="synchronization.synchronize_frames", base=AutoRetryTask)
-def synchronize_frames(capturestudio_cache_root: str, excel_sheet: str = 'Apr_May 2025', excel_file_path: str = 'Capture Sessions.xls'):
+def synchronize_frames(capturestudio_cache_root: str, excel_sheet: str = 'Apr_May 2025', excel_file_path: Optional[str] = 'Capture Sessions.xls'):
     """
     Synchronize frames for a session based on the timestamps found in the frame filenames or external flash sync signal.
 
@@ -16,7 +16,7 @@ def synchronize_frames(capturestudio_cache_root: str, excel_sheet: str = 'Apr_Ma
     excel_sheet: str, optional
         Name of the Excel sheet containing the session data (default: 'Apr_May 2025').
     excel_file_path: str, optional
-        Path to the Excel file containing the session data (default: 'Capture Sessions.xls').
+        Path to the Excel file containing the session data (default: 'Capture Sessions.xls'). None for local captures.
     """
     from preprocessing.sync import synchronize_frames_for_session
     sync_successful = synchronize_frames_for_session(capturestudio_cache_root, excel_sheet, excel_file_path)

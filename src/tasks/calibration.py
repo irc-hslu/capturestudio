@@ -4,7 +4,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Tuple, Optional, Sequence, Literal
+from typing import Dict, List, Tuple, Optional, Sequence, Literal, Union
 
 import cv2
 import numpy as np
@@ -15,6 +15,115 @@ from tasks import app, AutoRetryTask
 from utils.misc import PathUtils, log
 
 MAX_BOARD_RMSE = 0.040
+DEFAULT_CALIBRATION_PATTERN = 'charuco_6x4_a2'
+
+
+def charuco_board_from_config(board_config: dict) -> cv2.aruco.CharucoBoard:
+    """
+    Build a ChArUco board from its configuration, as stored alongside the 2D detections.
+
+    Parameters
+    ----------
+    board_config : dict
+        With ``squaresX``, ``squaresY``, ``squareLength`` and ``markerLength`` (in meters) and the OpenCV ``dictionary`` id.
+
+    Returns
+    -------
+    cv2.aruco.CharucoBoard
+        The board.
+    """
+    return cv2.aruco.CharucoBoard(
+        size=[int(board_config['squaresX']), int(board_config['squaresY'])],
+        squareLength=float(board_config['squareLength']),
+        markerLength=float(board_config['markerLength']),
+        dictionary=cv2.aruco.getPredefinedDictionary(int(board_config['dictionary'])),
+    )
+
+
+def load_charuco_profile(calibration_pattern: str, square_size_cm: float) -> dict:
+    """
+    Describe a printed ChArUco board: the layout of its pattern plus the square size measured on the print.
+
+    The pattern files only fix the layout (rows, columns, marker dictionary and marker-to-square ratio), since the same
+    pattern is printed at different sizes.
+
+    Parameters
+    ----------
+    calibration_pattern : str
+        Pattern folder in ``resources/calibration_patterns``, e.g. "charuco_6x4_a2".
+    square_size_cm : float
+        Side of one chessboard square on the printed board, in centimeters.
+
+    Returns
+    -------
+    dict
+        The pattern's ``charuco_info.json`` with ``square_size_override_cm`` set to the measured size.
+    """
+    if square_size_cm is None or float(square_size_cm) <= 0:
+        raise ValueError(f"The printed board's square size is required (got {square_size_cm}). Measure one square on the "
+                         f"print in cm and pass it, e.g. capture.submit --board-square-size-cm 9.5")
+    with open(PathUtils.resources_path() / 'calibration_patterns' / calibration_pattern / 'charuco_info.json', 'r') as fp:
+        charuco_profile = json.load(fp)
+    charuco_profile['square_size_override_cm'] = float(square_size_cm)
+    return charuco_profile
+
+
+def load_session_board(session_metadata_path: Union[str, Path], square_size_cm: Optional[float] = None) -> Tuple[str, float]:
+    """
+    Find the pattern and measured square size of the board used in a calibration capture.
+
+    Parameters
+    ----------
+    session_metadata_path : Union[str, Path]
+        The capture's ``session_metadata.json``.
+    square_size_cm : float, optional
+        Measured square size in centimeters. Overrides the one recorded at capture time, and is required for captures
+        that did not record one.
+
+    Returns
+    -------
+    Tuple[str, float]
+        The pattern folder name and the square size in centimeters.
+    """
+    session_metadata = {}
+    if Path(session_metadata_path).exists():
+        with open(session_metadata_path, 'r') as fp:
+            session_metadata = json.load(fp)
+    calibration_pattern = session_metadata.get('calibration_pattern') or DEFAULT_CALIBRATION_PATTERN
+    if square_size_cm is None:
+        square_size_cm = session_metadata.get('board_square_size_cm')
+    if square_size_cm is None:
+        raise ValueError(f"No board square size recorded in {session_metadata_path}. Measure one square on the printed "
+                         f"board in cm and pass it, e.g. capture.submit --board-square-size-cm 9.5")
+    return calibration_pattern, float(square_size_cm)
+
+
+def load_charuco_board(calibration_pattern: str, square_size_cm: float) -> Tuple[cv2.aruco.CharucoBoard, dict]:
+    """
+    Build a printed ChArUco board.
+
+    Parameters
+    ----------
+    calibration_pattern : str
+        Pattern folder in ``resources/calibration_patterns``.
+    square_size_cm : float
+        Side of one chessboard square on the printed board, in centimeters.
+
+    Returns
+    -------
+    Tuple[cv2.aruco.CharucoBoard, dict]
+        The board, and its configuration as accepted by :func:`charuco_board_from_config`.
+    """
+    charuco_profile = load_charuco_profile(calibration_pattern, square_size_cm)
+    square_size_cm = charuco_profile['square_size_override_cm']
+    board_config = dict(
+        squaresX=int(charuco_profile['columns']),
+        squaresY=int(charuco_profile['rows']),
+        squareLength=square_size_cm * 0.01,
+        markerLength=square_size_cm * float(charuco_profile['aruco_scale']) * 0.01,
+        dictionary=int(getattr(cv2.aruco, charuco_profile['dictionary'])),
+    )
+    return charuco_board_from_config(board_config), board_config
 
 
 @dataclass
@@ -121,7 +230,7 @@ def _depth_to_3d(intrinsics: np.ndarray, corners_2d: np.ndarray, depths: np.ndar
 
 
 @app.task(name="calibration.detect_corners_2d", base=AutoRetryTask)
-def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, total_detections: int = -1, force: bool = False):
+def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, total_detections: int = -1, board_square_size_cm: Optional[float] = None, force: bool = False):
     """Detect full ChArUco boards in color images and store 2D corners.
 
     For each color image in `color_dir`, this task creates a JSON file with
@@ -139,11 +248,13 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
         Directory containing color images (jpg).
     out_dir : str
         Directory where detection JSON files will be written.
-    session_metadata_path : int
-        Path to session_metadata.json file from which to load the charuco profile key.
+    session_metadata_path : str
+        Path to the capture's session_metadata.json, which records the board pattern and its measured square size.
     total_detections : int, optional
         Maximum number of successful detections to store. If negative,
         all successful detections are stored.
+    board_square_size_cm : float, optional
+        Measured square size of the printed board in centimeters, if not recorded at capture time or to correct it.
     """
     color_dir_path = Path(color_dir)
     out_dir_path = Path(out_dir)
@@ -153,26 +264,9 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
     if not color_files:
         raise RuntimeError(f"No color images found in {color_dir_path}")
 
-    # Load charuco profile
-    if Path(session_metadata_path).exists():
-        with open(session_metadata_path, 'r') as fp:
-            calibration_pattern = json.load(fp).get('calibration_pattern', 'charuco_6x4_a2')
-    else:
-        log('[calibration.detect_corners_2d] session_metadata.json not found, using default charuco_6x4_a2', 'warning')
-        calibration_pattern = 'charuco_6x4_a2'
-    with open(PathUtils.resources_path() / 'calibration_patterns' / calibration_pattern / 'charuco_info.json', 'r') as fp:
-        charuco_profile = json.load(fp)
-    aruco_dict = cv2.aruco.getPredefinedDictionary(getattr(cv2.aruco, charuco_profile['dictionary']))
-    board = cv2.aruco.CharucoBoard(
-        size=[int(charuco_profile['columns']), int(charuco_profile['rows'])],
-        squareLength=float(charuco_profile['square_size_overide_cm']) * 0.01,
-        markerLength=float(charuco_profile['square_size_overide_cm']) * float(charuco_profile['aruco_scale']) * 0.01,
-        dictionary=aruco_dict,
-    )
+    board, board_config = load_charuco_board(*load_session_board(session_metadata_path, board_square_size_cm))
     board_num_corners = int(np.asarray(board.getChessboardCorners()).shape[0])
-
-    # detect corners
-    detector_params = cv2.aruco.DetectorParameters()
+    detector = cv2.aruco.CharucoDetector(board)
     det_count = 0
     for color_path in color_files:
         json_path = out_dir_path / f"{color_path.stem}.json"
@@ -191,19 +285,7 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
             continue
 
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        corners, ids, _ = cv2.aruco.detectMarkers(
-            gray, aruco_dict, parameters=detector_params
-        )
-        if ids is None or len(ids) == 0:
-            with open(json_path, "w") as f:
-                json.dump({}, f)
-            continue
-        ret, charuco_corners, charuco_ids = cv2.aruco.interpolateCornersCharuco(
-            markerCorners=corners,
-            markerIds=ids,
-            image=gray,
-            board=board,
-        )
+        charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
         if charuco_ids is None or charuco_corners is None or charuco_ids.shape[0] != board_num_corners:
             with open(json_path, "w") as f:
                 json.dump({}, f)
@@ -220,13 +302,7 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
             json.dump({
                 "ids": ids_sorted.tolist(),
                 "corners_2d": corners_sorted.tolist(),
-                "board": {
-                    "squaresX": int(charuco_profile['columns']),
-                    "squaresY": int(charuco_profile['rows']),
-                    "squareLength": float(charuco_profile['square_size_overide_cm']) * 0.01,
-                    "markerLength": float(charuco_profile['square_size_overide_cm']) * float(charuco_profile['aruco_scale']) * 0.01,
-                    "dictionary": int(getattr(cv2.aruco, charuco_profile['dictionary'])),
-                },
+                "board": board_config,
             }, f)
         det_count += 1
 
@@ -1911,20 +1987,9 @@ def calibrate_hslu(
             break
     if board_config is None:
         raise RuntimeError("Could not find board configuration in any 3D JSON file.")
-    squaresX = int(board_config["squaresX"])
-    squaresY = int(board_config["squaresY"])
-    squareLength = float(board_config["squareLength"])
-    markerLength = float(board_config["markerLength"])
-    dictionary_id = int(board_config["dictionary"])
-    log(f"[calibration::calibrate_hslu] Board configuration: {squaresX}x{squaresY}, "
-        f"squareLength={squareLength}, markerLength={markerLength}, dict={dictionary_id}", "debug")
-    aruco_dict = cv2.aruco.getPredefinedDictionary(dictionary_id)
-    board = cv2.aruco.CharucoBoard(
-        size=[squaresX, squaresY],
-        squareLength=squareLength,
-        markerLength=markerLength,
-        dictionary=aruco_dict,
-    )
+    log(f"[calibration::calibrate_hslu] Board configuration: {board_config['squaresX']}x{board_config['squaresY']}, "
+        f"squareLength={board_config['squareLength']}, markerLength={board_config['markerLength']}, dict={board_config['dictionary']}", "debug")
+    board = charuco_board_from_config(board_config)
     board_points_all = np.asarray(board.getChessboardCorners(), dtype=np.float64)
     board_num_corners = int(board_points_all.shape[0])
 
@@ -2164,7 +2229,7 @@ def calibrate_hslu(
 
 
 @app.task(name="calibration.generate_caliscope_config", base=AutoRetryTask)
-def generate_caliscope_config(capturestudio_cache_root: str, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None):
+def generate_caliscope_config(capturestudio_cache_root: str, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None):
     """
     Generate a configuration file for Caliscope-based calibration from a Capture Studio session directory.
 
@@ -2174,6 +2239,8 @@ def generate_caliscope_config(capturestudio_cache_root: str, rotate: Optional[Li
         Path to the session folder containing camera directories, e.g. "/root/CAPTURESTUDIO_CACHE/Vlad_1_Calib_1".
     rotate: Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180'], optional
         If provided, the intrinsic parameters will be rotated accordingly. `rotate` is the rotation needed to *unrotate* the inputs so that the (physical) floor is at the bottom of the image and the ceiling at the top.
+    board_square_size_cm: float, optional
+        Measured square size of the printed board in centimeters, if not recorded at capture time or to correct it.
     """
     # Define output directory for caliscope-based calibration
     capturestudio_cache_root = Path(capturestudio_cache_root)
@@ -2269,17 +2336,7 @@ def generate_caliscope_config(capturestudio_cache_root: str, rotate: Optional[Li
     # 2) Targets / intrinsic_charuco.toml
     Path(caliscope_dir / 'calibration' / 'targets').mkdir(parents=True, exist_ok=True)
     if not (caliscope_dir / 'calibration' / 'targets' / 'intrinsic_charuco.toml').is_file():
-        # Load charuco profile
-        if (capturestudio_cache_root / 'orbbec' / 'session_metadata.json').exists():
-            with open(capturestudio_cache_root / 'orbbec' / 'session_metadata.json', 'r') as fp:
-                calibration_pattern = json.load(fp).get('calibration_pattern', 'charuco_6x4_a2')
-        else:
-            log('[calibration.generate_caliscope_config] session_metadata.json not found, using default charuco_6x4_a2', 'warning')
-            calibration_pattern = 'charuco_6x4_a2'
-        with open(PathUtils.resources_path() / 'calibration_patterns' / calibration_pattern / 'charuco_info.json', 'r') as fp:
-            charuco_profile = json.load(fp)
-
-        # Generate cam_array_config file using intrinsic and distortion parameters
+        charuco_profile = load_charuco_profile(*load_session_board(capturestudio_cache_root / 'orbbec' / 'session_metadata.json', board_square_size_cm))
         with open(caliscope_dir / 'calibration' / 'targets' / 'intrinsic_charuco.toml', 'w') as fp:
             toml.dump(charuco_profile, fp)
         log(f"[calibration.generate_caliscope_config] Charuco configuration file generated to {caliscope_dir / 'calibration' / 'targets' / 'intrinsic_charuco.toml'}", 'debug')

@@ -3,8 +3,10 @@ from __future__ import annotations
 import enum
 import hashlib
 import importlib
+import importlib.util
 import inspect
 import io
+import itertools
 import logging
 import os
 import random
@@ -14,10 +16,13 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import warnings
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Callable, List, Tuple, Union, Optional, Literal, Type, Dict, Any
+from typing import Callable, List, Tuple, Union, Optional, Literal, Type, Dict, Any, Iterable, Iterator, Deque
 
 import cv2
 import humanize
@@ -59,8 +64,8 @@ DEPTH_FILTERER_LOCK = threading.Lock()
 
 class Env(dict):
     """Env Class:
-    A class that represents the environment variables of the project. It is a dictionary of the environment variables
-    defined in the `.env` file in the project root directory.
+    A class that represents the environment variables of the project: those defined in the `.env` file in the project
+    root directory, overridden by variables exported in the shell, e.g. ``CAPTURESTUDIO_CACHE=/tmp/cc python ...``.
     """
     LOADED_ENV = False
 
@@ -68,9 +73,7 @@ class Env(dict):
         if env_path is None:
             env_path = PathUtils.project_path() / '.env'
         super().__init__(**dotenv_values(env_path))
-        for key, value in os.environ.items():
-            if key not in self.keys():
-                self.__setitem__(key, value)
+        self.update(os.environ)
         if env_path.exists() and not self.__class__.LOADED_ENV:
             load_dotenv(str(env_path))
             self.__class__.LOADED_ENV = True
@@ -537,6 +540,28 @@ class PathUtils:
             raise ValueError(f"Unsupported file type for verification: {ext}")
 
     @classmethod
+    def verify_jpeg_bytes(cls, data: Union[np.ndarray, bytes]) -> bool:
+        """
+        In-memory integrity check of an encoded JPEG, cheap enough to run on every captured frame. Decoding at 1/8
+        scale walks the whole entropy-coded stream but skips most of the inverse DCT.
+
+        Parameters
+        ----------
+        data : Union[np.ndarray, bytes]
+            Encoded JPEG. Shape (N,), dtype uint8 when given as an array.
+
+        Returns
+        -------
+        bool
+            Whether the JPEG decodes.
+        """
+        data = np.frombuffer(data, dtype=np.uint8) if isinstance(data, (bytes, bytearray, memoryview)) else data
+        try:
+            return data.size > 0 and cv2.imdecode(data, cv2.IMREAD_REDUCED_GRAYSCALE_8) is not None
+        except cv2.error:
+            return False
+
+    @classmethod
     def sync_dir(cls, dir_path: Path) -> None:
         for camera_dir in Path(dir_path).iterdir():
             if not camera_dir.is_dir() or not camera_dir.exists():
@@ -555,19 +580,50 @@ class PathUtils:
                 finally:
                     os.close(dir_fd)
 
-    @classmethod
-    def write_file(cls, file_path: Path, data: Union[np.ndarray, torch.Tensor], png_type: Literal["depth", "flow", "generic"] = "generic") -> None:
+    @staticmethod
+    def tmp_path(file_path: Path) -> Path:
         """
-        Store `data` at `file_path` in one atomic write and force it to disk.
+        Hidden temporary sibling of a file, unique to the calling process and thread, to write to before an atomic
+        ``os.replace``. Concurrent writers of the same file therefore never clash.
+
+        Parameters
+        ----------
+        file_path : Path
+            The final path of the file.
+
+        Returns
+        -------
+        Path
+            e.g. .1790534784620.png.4242-1399.tmp next to the file.
+        """
+        return file_path.with_name(f'.{file_path.name}.{os.getpid()}-{threading.get_ident()}.tmp')
+
+    @classmethod
+    def write_file(cls, file_path: Path, data: Union[np.ndarray, torch.Tensor, bytes], png_type: Literal["depth", "flow", "generic"] = "generic", fsync: bool = True) -> None:
+        """
+        Store `data` at `file_path` in one atomic write: the file is written next to its destination and renamed into
+        place, so readers never see a half-written file.
 
         Supported extensions: .jpg / .jpeg, .png, .npy
 
+        * bytes       – already encoded, written as they are (any extension)
         * PNG
             • depth   – clip to [0 mm, 5000 mm], multiply by 13, save as 16-bit PNG
             • flow    – delegated to FlowUtils.write_flow_to_png_custom(data)
             • generic – regular 8-bit or 16-bit PNG via cv2
         * JPEG        – saved with quality = 95
         * NumPy .npy  – round-tripped through an in-memory buffer
+
+        Parameters
+        ----------
+        file_path : Path
+            Destination file.
+        data : Union[np.ndarray, torch.Tensor, bytes]
+            Array to encode, or already encoded bytes.
+        png_type : Literal["depth", "flow", "generic"], optional
+            How an array is encoded when `file_path` is a PNG.
+        fsync : bool, optional
+            Force the file to disk before returning. Turn it off when writing many frames in a row.
 
         Raises
         ------
@@ -579,7 +635,10 @@ class PathUtils:
         # ------------------------------------------------------------------
         # 1. Encode completely in memory
         # ------------------------------------------------------------------
-        if ext == ".npy":
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            payload = data
+
+        elif ext == ".npy":
             bio = io.BytesIO()
             np.save(bio, data)
             payload = bio.getvalue()
@@ -612,11 +671,13 @@ class PathUtils:
         else:
             raise ValueError(f"Unsupported file extension: {ext}")
 
-        # single write
-        with open(file_path, "wb") as f:
+        tmp_path = cls.tmp_path(file_path)
+        with open(tmp_path, "wb") as f:
             f.write(payload)
-            f.flush()
-            os.fsync(f.fileno())
+            if fsync:
+                f.flush()
+                os.fsync(f.fileno())
+        os.replace(tmp_path, file_path)
 
     @classmethod
     def resources_path(cls) -> Path:
@@ -730,6 +791,152 @@ class PathUtils:
         return Path(env_get('WEBAPP_ROOT', str(cls.out_path() / 'WEBAPP_ROOT')))
 
 
+def prefetch(fn: Callable[[Any], Any], items: Iterable[Any], num_workers: int = 4, lookahead: int = 8) -> Iterator[Any]:
+    """
+    Apply ``fn`` to ``items`` in background threads and yield the results in order, staying at most ``lookahead`` items
+    ahead. Meant for reading the next frames while the current one is on the GPU: OpenCV and torchvision release the
+    GIL while decoding, so the reads truly run in parallel.
+
+    Parameters
+    ----------
+    fn : Callable[[Any], Any]
+        Loads one item, e.g. ``lambda path: PathUtils.read_file(path, png_type='depth')``.
+    items : Iterable[Any]
+        The items to load, in the order they are needed.
+    num_workers : int, optional
+        Number of reader threads.
+    lookahead : int, optional
+        Maximum number of loaded items waiting to be consumed, which bounds memory.
+
+    Yields
+    ------
+    Any
+        ``fn(item)`` for each item, in the order of ``items``.
+    """
+    items = iter(items)
+    pool = ThreadPoolExecutor(max_workers=num_workers)
+    pending: Deque[Future] = deque(pool.submit(fn, item) for item in itertools.islice(items, lookahead))
+    try:
+        while pending:
+            result = pending.popleft().result()
+            for item in items:
+                pending.append(pool.submit(fn, item))
+                break
+            yield result
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+class BackgroundWriter:
+    """
+    Write files with ``PathUtils.write_file`` in background threads, so encoding and disk writes overlap with compute.
+    Any other post-processing that ends in a write can be handed over with :meth:`submit`. At most ``max_pending`` jobs
+    are queued, which bounds memory, and a failed job is raised on a later call or when the context exits. Arrays must
+    not be modified after being handed over.
+
+    Parameters
+    ----------
+    num_workers : int, optional
+        Number of writer threads.
+    max_pending : int, optional
+        Maximum number of queued writes before ``write`` blocks.
+    """
+
+    def __init__(self, num_workers: int = 4, max_pending: int = 16):
+        self.num_workers = num_workers
+        self.max_pending = max_pending
+        self._pool: Optional[ThreadPoolExecutor] = None
+        self._pending: Deque[Future] = deque()
+
+    def __enter__(self) -> 'BackgroundWriter':
+        self._pool = ThreadPoolExecutor(max_workers=self.num_workers)
+        return self
+
+    def write(self, file_path: Path, data: Union[np.ndarray, torch.Tensor, bytes], **write_kwargs) -> None:
+        """
+        Queue a ``PathUtils.write_file(file_path, data, **write_kwargs)`` call.
+
+        Parameters
+        ----------
+        file_path : Path
+            Destination file.
+        data : Union[np.ndarray, torch.Tensor, bytes]
+            What to write.
+        **write_kwargs
+            Passed on to ``PathUtils.write_file``, e.g. ``png_type='depth'``.
+        """
+        self.submit(PathUtils.write_file, file_path, data, **write_kwargs)
+
+    def submit(self, fn: Callable[..., Any], *args, **kwargs) -> None:
+        """
+        Queue ``fn(*args, **kwargs)``, e.g. upsampling a result and writing it.
+
+        Parameters
+        ----------
+        fn : Callable[..., Any]
+            The job to run in the background.
+        *args, **kwargs
+            Passed on to ``fn``.
+        """
+        while len(self._pending) >= self.max_pending:
+            self._pending.popleft().result()
+        self._pending.append(self._pool.submit(fn, *args, **kwargs))
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        try:
+            while self._pending and exc_type is None:
+                self._pending.popleft().result()
+        finally:
+            self._pool.shutdown(wait=True, cancel_futures=exc_type is not None)
+            self._pending.clear()
+
+
+def load_torch_extension(name: str, sources: List[Union[str, Path]], extra_cflags: Optional[List[str]] = None, extra_cuda_cflags: Optional[List[str]] = None, **load_kwargs):
+    """
+    JIT-compile and load a C++/CUDA torch extension, with the compilers configured in the environment.
+
+    The build is named after a hash of its sources and flags, so checkouts with identical sources share one cached
+    build, while checkouts with different sources never rebuild each other's.
+
+    Parameters
+    ----------
+    name : str
+        Base name of the extension, e.g. "bilateral_filter_spatial_cuda".
+    sources : List[Union[str, Path]]
+        The .cpp and .cu files.
+    extra_cflags : List[str], optional
+        Flags for the C++ compiler.
+    extra_cuda_cflags : List[str], optional
+        Flags for nvcc.
+    **load_kwargs
+        Passed on to ``torch.utils.cpp_extension.load``.
+
+    Returns
+    -------
+    module
+        The loaded extension.
+    """
+    from torch.utils.cpp_extension import load
+    for key in ('CC', 'CXX', 'CUDAHOSTCXX', 'TORCH_CUDA_ARCH_LIST'):
+        if env_get(key, None) is not None:
+            os.environ[key] = env_get(key)
+    if 'CUDAHOSTCXX' not in os.environ and 'CXX' in os.environ:
+        os.environ['CUDAHOSTCXX'] = os.environ['CXX']
+    extra_include_paths = [env_get('CUDA_INCLUDE_PATH')] if env_get('CUDA_INCLUDE_PATH', None) is not None else []
+    digest = hashlib.sha1()
+    for source in sources:
+        digest.update(Path(source).read_bytes())
+    digest.update(repr((extra_cflags, extra_cuda_cflags, sorted(load_kwargs.items()), os.environ.get('TORCH_CUDA_ARCH_LIST'))).encode())
+    return load(
+        name=f'{name}_{digest.hexdigest()[:10]}',
+        sources=[str(source) for source in sources],
+        extra_cflags=extra_cflags or [],
+        extra_cuda_cflags=extra_cuda_cflags or [],
+        extra_include_paths=extra_include_paths,
+        **load_kwargs,
+    )
+
+
 def get_depth_filterer(filter_type: str) -> Optional[Any]:
     """Returns the depth filterer of the given type.
 
@@ -743,7 +950,6 @@ def get_depth_filterer(filter_type: str) -> Optional[Any]:
     Optional[Any]
         The depth filterer of the given type or None if the type is not supported.
     """
-    global DEPTH_FILTERERS, DEPTH_FILTERER_LOCK
     with DEPTH_FILTERER_LOCK:
         if filter_type not in DEPTH_FILTERERS:
             raise ValueError(f"Unsupported depth filterer type: {filter_type}")
@@ -830,13 +1036,28 @@ def get_segmentor(which: Literal['sam2', 'sam3'] = 'sam3', **kwargs):
 
 
 def get_of_estimator():
+    """
+    VideoFlow optical flow estimator (BOF, Sintel weights), loaded once per process.
+
+    VideoFlow imports its optional ``alt_cuda_corr`` extension unconditionally, although only its "efficient"
+    correlation uses it. When the extension is not compiled, an empty module stands in for it, which is safe because
+    the Sintel config uses the default correlation.
+
+    Returns
+    -------
+    Tuple[torch.nn.Module, type]
+        The estimator on the GPU, and VideoFlow's ``InputPadder`` class.
+    """
     global OF_ESTIMATOR, OF_ESTIMATOR_PADDER
     with OF_ESTIMATOR_LOCK:
         if OF_ESTIMATOR is None:
             of_estimator_ckpt = str(PathUtils.checkpoints_path() / 'videoflow' / 'BOF_sintel.pth')
+            if importlib.util.find_spec('alt_cuda_corr') is None:
+                sys.modules['alt_cuda_corr'] = types.ModuleType('alt_cuda_corr')
             from videoflow.core.Networks import build_network
             from videoflow.configs.sintel import get_cfg
             sintel_cfg = get_cfg()
+            assert sintel_cfg.BOFNet.corr_fn != 'efficient' or hasattr(sys.modules['alt_cuda_corr'], 'forward'), 'The efficient VideoFlow correlation needs alt_cuda_corr to be compiled.'
             bofnet = build_network(sintel_cfg)
             bofnet.load_state_dict({k[7:]: v for k, v in torch.load(of_estimator_ckpt).items() if k.startswith('module.')})
             bofnet.eval().cuda()
