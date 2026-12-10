@@ -1044,7 +1044,7 @@ class SyncedSession:
 
     def export_tasks_graph(self, export_path: Union[Path, str, Literal['auto']] = 'auto', export_format: Literal['svg', 'pdf', 'png'] = 'pdf') -> 'SyncedSession':
         if export_path == 'auto':
-            export_path = self.capturestudio_cache_path / f'pipeline_{datetime.now().strftime("%d_%m_%Y__%H_%S")}.{export_format}'
+            export_path = self.capturestudio_cache_path / f'pipeline_{datetime.now().strftime("%d_%m_%Y__%H_%M_%S")}.{export_format}'
         self._pipeline.to_svg(svg_path=export_path)
         return self
 

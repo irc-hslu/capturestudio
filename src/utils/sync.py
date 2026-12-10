@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import struct
@@ -6,14 +7,73 @@ from typing import Dict, Optional, List, Union, Tuple
 
 from utils.misc import log
 
+SYNC_TOLERANCE_MARGIN_MS = 2.0
+
 
 class SyncUtils:
+    @staticmethod
+    def frame_tolerance_ms(fps: float, margin_ms: float = SYNC_TOLERANCE_MARGIN_MS) -> float:
+        """
+        Largest timestamp spread allowed inside one set of synchronized frames.
+
+        Cameras that are not hardware-synchronized can run up to half a frame out of phase with each other, so a set may
+        span half a frame period. The margin absorbs the whole-millisecond rounding of the camera timestamps and their
+        frame-to-frame jitter (intervals alternate between 33 and 34 ms at 30 fps). Since the result stays well below a
+        full period, two frames of the same camera can never fall into the same set.
+
+        Parameters
+        ----------
+        fps : float
+            Capture frame rate.
+        margin_ms : float, optional
+            Extra milliseconds on top of half a frame period.
+
+        Returns
+        -------
+        float
+            The tolerance in milliseconds, e.g. about 18.7 ms at 30 fps.
+        """
+        assert fps > 0, f"Invalid fps={fps}"
+        return 1000.0 / (2.0 * fps) + margin_ms
+
+    @staticmethod
+    def capture_fps(capture_path: Union[str, Path], default: float = 30.0) -> float:
+        """
+        Color frame rate a capture was recorded at, read from its ``session_metadata.json``.
+
+        Parameters
+        ----------
+        capture_path : str or Path
+            Capture root (holding ``orbbec/``) or the folder that holds ``session_metadata.json`` itself.
+        default : float, optional
+            Frame rate used when the capture has no metadata or the metadata does not record one.
+
+        Returns
+        -------
+        float
+            The color frame rate.
+        """
+        capture_path = Path(capture_path)
+        for metadata_path in (capture_path / 'session_metadata.json', capture_path / 'orbbec' / 'session_metadata.json'):
+            if not metadata_path.is_file():
+                continue
+            with open(metadata_path, 'r') as f:
+                metadata = json.load(f)
+            fps = metadata.get('system', {}).get('color_fps')
+            if not fps:
+                profiles = metadata.get('session_metadata', {}).get('cam_profiles', {}).values()
+                fps = next((p['color']['fps'] for p in profiles if p.get('color', {}).get('fps')), None)
+            if fps:
+                return float(fps)
+        log(f"[SyncUtils::capture_fps] no frame rate recorded for {capture_path}, assuming {default} fps", 'debug')
+        return float(default)
+
     @classmethod
     def generate_multisync_info(
             cls,
             capture_path: str,
             hosts: Optional[Dict[int, Dict[str, Union[List[int], int, float, bool]]]] = None,
-            tolerance_ms: int = 15,
+            tolerance_ms: Optional[float] = None,
             max_clusters: int = 100_000,
             info_name: str = 'multi_sync.info',
             force: bool = False
@@ -38,10 +98,15 @@ class SyncUtils:
 
         The binary record stores raw_ts and write_idx, to be loaded by load_multisync_info().
         Clustering uses virtual_ts.
+
+        tolerance_ms is the largest spread of virtual timestamps inside one cluster. It defaults to half a frame period
+        of the capture's frame rate plus a small margin, see frame_tolerance_ms().
         """
         capture_path = Path(capture_path)
         orbbec_path = capture_path / 'orbbec'
         info_path = orbbec_path / info_name
+        if tolerance_ms is None:
+            tolerance_ms = cls.frame_tolerance_ms(cls.capture_fps(capture_path))
 
         assert orbbec_path.exists(), f"Missing Orbbec root: {orbbec_path}"
         assert tolerance_ms >= 0, f"Invalid tolerance_ms={tolerance_ms}"
@@ -251,7 +316,7 @@ class SyncUtils:
             f"full_clusters={full_clusters}, "
             f"cams={cam_indices}, "
             f"hosts={'yes' if hosts is not None else 'no'}, "
-            f"tolerance_ms={tolerance_ms}",
+            f"tolerance_ms={tolerance_ms:.2f}",
             'info',
         )
 

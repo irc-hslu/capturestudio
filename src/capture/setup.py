@@ -29,6 +29,7 @@ from tqdm import tqdm
 
 from utils.filesystem import LocalFilesystem, IFilesystem
 from utils.misc import PathUtils, log, env_get
+from utils.sync import SyncUtils
 
 try:
     import pyorbbecsdk as porb
@@ -375,11 +376,14 @@ class SyncProcess(Process):
         Set by the producers whenever a new frame lands in any buffer.
     clusters_available : Event, optional
         Set by this process whenever a complete cluster is published.
-    tolerance : int, optional
-        Maximum timestamp distance (in camera timestamp units, i.e. ms) between frames of the same cluster.
+    fps : float, optional
+        Capture frame rate, which sets the default tolerance.
+    tolerance : float, optional
+        Largest timestamp spread (in camera timestamp units, i.e. ms) between the frames of one cluster. Defaults to half
+        a frame period plus a small margin, the same as the offline synchronization (see SyncUtils.frame_tolerance_ms).
     """
 
-    def __init__(self, buffers: List[SharedRingBuffer], file_path: Path, termination_event: Event, timestamps_available: Optional[Event] = None, clusters_available: Optional[Event] = None, tolerance: int = 16):
+    def __init__(self, buffers: List[SharedRingBuffer], file_path: Path, termination_event: Event, timestamps_available: Optional[Event] = None, clusters_available: Optional[Event] = None, fps: float = 30, tolerance: Optional[float] = None):
         assert all(hasattr(buf, 'idx2ts_list') and isinstance(buf.idx2ts_list, ShareableList) for buf in buffers), "All buffers must have an initialized idx2ts_list."
         super().__init__(daemon=True)
 
@@ -389,7 +393,7 @@ class SyncProcess(Process):
         self.termination_event = termination_event
         self.timestamps_available = timestamps_available if timestamps_available is not None else Event()
         self.clusters_available = clusters_available if clusters_available is not None else Event()
-        self.tolerance = tolerance
+        self.tolerance = tolerance if tolerance is not None else SyncUtils.frame_tolerance_ms(fps)
         self.file_fpath = file_path
         self._file = None
 
@@ -445,7 +449,7 @@ class SyncProcess(Process):
             self.unflushed_indices = [idx - prune_count for idx in self.unflushed_indices]
 
     def _fits(self, cl: dict, ts: int) -> bool:
-        return cl["min_ts"] - self.tolerance <= ts <= cl["max_ts"] + self.tolerance
+        return max(cl["max_ts"], ts) - min(cl["min_ts"], ts) <= self.tolerance
 
     @staticmethod
     def _join(cl: dict, cam_id: int, ts: int, idx: int):
@@ -1760,6 +1764,7 @@ class CaptureSystem:
                     termination_event=self.sync_termination_event,
                     timestamps_available=self.sync_data_available,
                     clusters_available=self.clusters_available,
+                    fps=self.color_fps,
                 )
                 self.sync_process.start()
                 log(f'[{self.__class__.__name__}::start] Capture system started', 'info')

@@ -934,124 +934,6 @@ class _MultiViewCalibratorFull:
         fig.savefig(str(out_path), dpi=150)
         plt.close(fig)
 
-    def compute_pixel_rmse(
-            self,
-            per_cam_data: List[List[Optional[dict]]],
-            cam_dirs: List[Path],
-            camera_names: Sequence[str],
-    ) -> Tuple[float, Dict[str, float]]:
-        """Compute 3D->2D reprojection RMSE in pixels per camera and globally.
-
-        For each camera and each frame where we have:
-        - 'corners_3d' : 3D points in that camera's coordinates
-        - 'corners_2d' : detected 2D Charuco corners
-        - intrinsics   : color_intri.npy under the camera parameters dir
-
-        we:
-        - project corners_3d into the image using intrinsics
-        - compare to corners_2d (in pixels)
-        - accumulate squared pixel errors
-
-        Parameters
-        ----------
-        per_cam_data : list
-            per_cam_data[cam_idx][frame_idx] is the JSON dict for that
-            camera/frame, as loaded earlier in calibrate_hslu.
-        cam_dirs : list of Path
-            Directories containing 3D corner JSON files, one per camera.
-        camera_names : sequence of str
-            Names of cameras, index-aligned with cam_dirs.
-
-        Returns
-        -------
-        rmse_global_px : float
-            Global RMSE over all cameras and frames, in pixels.
-        rmse_per_cam_px : dict
-            Mapping camera_name -> RMSE in pixels (NaN if no valid measurements).
-        """
-        # Load intrinsics per camera
-        intrinsics_by_cam: Dict[int, np.ndarray] = {}
-        for cam_idx, cam_dir in enumerate(cam_dirs):
-            # cam_dir is the 3D-corners dir; its parent is the camera dir (e.g. cam01)
-            cam_root = cam_dir.parent
-            param_dir = cam_root / "parameters"
-            K_path = param_dir / "color_intri.npy"
-            if not K_path.exists():
-                log(f"[calibration::calibrate_hslu] Intrinsics not found for {camera_names[cam_idx]} at {K_path}, "
-                    f"skipping pixel RMSE for this camera.", "warning")
-                continue
-            K = np.load(str(K_path))
-            intrinsics_by_cam[cam_idx] = K
-
-        per_cam_sq_err: Dict[int, float] = {i: 0.0 for i in range(len(cam_dirs))}
-        per_cam_count: Dict[int, int] = {i: 0 for i in range(len(cam_dirs))}
-
-        for cam_idx, cam_data in enumerate(per_cam_data):
-            if cam_idx not in intrinsics_by_cam:
-                continue
-            K = intrinsics_by_cam[cam_idx]
-            fx, fy = float(K[0, 0]), float(K[1, 1])
-            cx, cy = float(K[0, 2]), float(K[1, 2])
-
-            for frame_data in cam_data:
-                if (
-                        not frame_data
-                        or "corners_3d" not in frame_data
-                        or "corners_2d" not in frame_data
-                ):
-                    continue
-
-                P_c = np.asarray(frame_data["corners_3d"], dtype=np.float64)  # (N, 3)
-                uv_meas = np.asarray(frame_data["corners_2d"], dtype=np.float64)  # (N, 2)
-
-                if P_c.shape[0] == 0 or P_c.shape[0] != uv_meas.shape[0]:
-                    continue
-
-                X = P_c[:, 0]
-                Y = P_c[:, 1]
-                Z = P_c[:, 2]
-
-                valid = Z > 0.0
-                if not np.any(valid):
-                    continue
-
-                X = X[valid]
-                Y = Y[valid]
-                Z = Z[valid]
-                uv_meas_valid = uv_meas[valid]
-
-                # Pinhole projection (no distortion, already undistorted)
-                u_pred = fx * (X / Z) + cx
-                v_pred = fy * (Y / Z) + cy
-                uv_pred = np.stack([u_pred, v_pred], axis=1)
-
-                err = uv_pred - uv_meas_valid
-                se = float(np.sum(err ** 2))
-                n = err.shape[0]
-
-                per_cam_sq_err[cam_idx] += se
-                per_cam_count[cam_idx] += n
-
-        # Global RMSE
-        global_sq = sum(per_cam_sq_err.values())
-        global_n = sum(per_cam_count.values())
-        if global_n > 0:
-            rmse_global_px = float(np.sqrt(global_sq / global_n))
-        else:
-            rmse_global_px = float("nan")
-
-        # Per-camera RMSE
-        rmse_per_cam_px: Dict[str, float] = {}
-        for cam_idx, name in enumerate(camera_names):
-            n = per_cam_count.get(cam_idx, 0)
-            if n > 0:
-                rmse = float(np.sqrt(per_cam_sq_err[cam_idx] / n))
-            else:
-                rmse = float("nan")
-            rmse_per_cam_px[name] = rmse
-
-        return rmse_global_px, rmse_per_cam_px
-
     def calibrate(self) -> Tuple[Dict[str, np.ndarray], dict]:
         """Run bundle adjustment and return camera poses and error stats.
 
@@ -1516,124 +1398,6 @@ class _MultiViewCalibrator:
             "error_histogram": error_histogram,
         }
 
-    def compute_pixel_rmse(
-            self,
-            per_cam_data: List[List[Optional[dict]]],
-            cam_dirs: List[Path],
-            camera_names: Sequence[str],
-    ) -> Tuple[float, Dict[str, float]]:
-        """Compute 3D->2D reprojection RMSE in pixels per camera and globally.
-
-        For each camera and each frame where we have:
-        - 'corners_3d' : 3D points in that camera's coordinates
-        - 'corners_2d' : detected 2D Charuco corners
-        - intrinsics   : color_intri.npy under the camera parameters dir
-
-        we:
-        - project corners_3d into the image using intrinsics
-        - compare to corners_2d (in pixels)
-        - accumulate squared pixel errors
-
-        Parameters
-        ----------
-        per_cam_data : list
-            per_cam_data[cam_idx][frame_idx] is the JSON dict for that
-            camera/frame, as loaded earlier in calibrate_hslu.
-        cam_dirs : list of Path
-            Directories containing 3D corner JSON files, one per camera.
-        camera_names : sequence of str
-            Names of cameras, index-aligned with cam_dirs.
-
-        Returns
-        -------
-        rmse_global_px : float
-            Global RMSE over all cameras and frames, in pixels.
-        rmse_per_cam_px : dict
-            Mapping camera_name -> RMSE in pixels (NaN if no valid measurements).
-        """
-        # Load intrinsics per camera
-        intrinsics_by_cam: Dict[int, np.ndarray] = {}
-        for cam_idx, cam_dir in enumerate(cam_dirs):
-            # cam_dir is the 3D-corners dir; its parent is the camera dir (e.g. cam01)
-            cam_root = cam_dir.parent
-            param_dir = cam_root / "parameters"
-            K_path = param_dir / "color_intri.npy"
-            if not K_path.exists():
-                log(f"[calibration::calibrate_hslu] Intrinsics not found for {camera_names[cam_idx]} at {K_path}, "
-                    f"skipping pixel RMSE for this camera.", "warning")
-                continue
-            K = np.load(str(K_path))
-            intrinsics_by_cam[cam_idx] = K
-
-        per_cam_sq_err: Dict[int, float] = {i: 0.0 for i in range(len(cam_dirs))}
-        per_cam_count: Dict[int, int] = {i: 0 for i in range(len(cam_dirs))}
-
-        for cam_idx, cam_data in enumerate(per_cam_data):
-            if cam_idx not in intrinsics_by_cam:
-                continue
-            K = intrinsics_by_cam[cam_idx]
-            fx, fy = float(K[0, 0]), float(K[1, 1])
-            cx, cy = float(K[0, 2]), float(K[1, 2])
-
-            for frame_data in cam_data:
-                if (
-                        not frame_data
-                        or "corners_3d" not in frame_data
-                        or "corners_2d" not in frame_data
-                ):
-                    continue
-
-                P_c = np.asarray(frame_data["corners_3d"], dtype=np.float64)  # (N, 3)
-                uv_meas = np.asarray(frame_data["corners_2d"], dtype=np.float64)  # (N, 2)
-
-                if P_c.shape[0] == 0 or P_c.shape[0] != uv_meas.shape[0]:
-                    continue
-
-                X = P_c[:, 0]
-                Y = P_c[:, 1]
-                Z = P_c[:, 2]
-
-                valid = Z > 0.0
-                if not np.any(valid):
-                    continue
-
-                X = X[valid]
-                Y = Y[valid]
-                Z = Z[valid]
-                uv_meas_valid = uv_meas[valid]
-
-                # Pinhole projection (no distortion, already undistorted)
-                u_pred = fx * (X / Z) + cx
-                v_pred = fy * (Y / Z) + cy
-                uv_pred = np.stack([u_pred, v_pred], axis=1)
-
-                err = uv_pred - uv_meas_valid
-                se = float(np.sum(err ** 2))
-                n = err.shape[0]
-
-                per_cam_sq_err[cam_idx] += se
-                per_cam_count[cam_idx] += n
-
-        # Global RMSE
-        global_sq = sum(per_cam_sq_err.values())
-        global_n = sum(per_cam_count.values())
-        if global_n > 0:
-            rmse_global_px = float(np.sqrt(global_sq / global_n))
-        else:
-            rmse_global_px = float("nan")
-
-        # Per-camera RMSE
-        rmse_per_cam_px: Dict[str, float] = {}
-        for cam_idx, name in enumerate(camera_names):
-            n = per_cam_count.get(cam_idx, 0)
-            if n > 0:
-                rmse = float(np.sqrt(per_cam_sq_err[cam_idx] / n))
-            else:
-                rmse = float("nan")
-            rmse_per_cam_px[name] = rmse
-
-        return rmse_global_px, rmse_per_cam_px
-
     def plot_camera_poses(self, poses: Dict[str, np.ndarray], out_path: str | Path) -> None:
         """Plot calibrated camera centers and look directions.
 
@@ -1818,6 +1582,86 @@ class _MultiViewCalibrator:
 
         stats = self._compute_error_stats(x_opt)
         return poses, stats
+
+
+def triangulated_pixel_rmse(
+        per_cam_data: List[List[Optional[dict]]],
+        poses: Dict[str, np.ndarray],
+        cam_dirs: Dict[str, Union[str, Path]],
+        camera_names: Sequence[str],
+) -> Tuple[float, Dict[str, float]]:
+    """
+    Pixel reprojection error of a calibration, measured the way Caliscope reports it.
+
+    In every synchronized frame, each board corner detected by at least two calibrated cameras is triangulated from
+    their 2D detections with the estimated poses and the sensor intrinsics and lens distortion (the detections come
+    from the raw, still distorted color frames). The triangulated corner is projected back into each of those cameras
+    and compared with its detection. Depth is not used, so the error reflects the poses and the detections only and is
+    directly comparable with Caliscope's.
+
+    Parameters
+    ----------
+    per_cam_data : List[List[Optional[dict]]]
+        Per camera (index-aligned with `camera_names`) and per synchronized frame, the corners written by
+        :func:`lift_corners_3d`, of which "ids" and "corners_2d" (detected pixels) are used. Empty entries are frames
+        without a usable board.
+    poses : Dict[str, np.ndarray]
+        Camera name to its (4, 4) world-to-camera transform. Cameras without a pose are left out.
+    cam_dirs : Dict[str, Union[str, Path]]
+        Camera name to its cache folder, where the sensor intrinsics are read from.
+    camera_names : Sequence[str]
+        Camera names, index-aligned with `per_cam_data`.
+
+    Returns
+    -------
+    Tuple[float, Dict[str, float]]
+        The RMSE in pixels over every reprojected detection, and per camera over its own detections (NaN when it never
+        saw a corner together with another calibrated camera).
+    """
+    calibrated = [cam_idx for cam_idx, name in enumerate(camera_names) if name in poses]
+    lenses = {cam_idx: load_sensor_intrinsics(cam_dirs[camera_names[cam_idx]])[:2] for cam_idx in calibrated}
+    world_to_cam = {cam_idx: np.asarray(poses[camera_names[cam_idx]], dtype=np.float64)[:3] for cam_idx in calibrated}  # (3, 4) each
+    rvecs = {cam_idx: cv2.Rodrigues(world_to_cam[cam_idx][:, :3])[0] for cam_idx in calibrated}
+    sq_err = {cam_idx: 0.0 for cam_idx in calibrated}
+    counts = {cam_idx: 0 for cam_idx in calibrated}
+
+    num_frames = min((len(per_cam_data[cam_idx]) for cam_idx in calibrated), default=0)
+    for frame_idx in range(num_frames):
+        views: Dict[int, List[Tuple[int, np.ndarray, np.ndarray]]] = {}
+        for cam_idx in calibrated:
+            data = per_cam_data[cam_idx][frame_idx]
+            if not (data and data.get("ids") and "corners_2d" in data):
+                continue
+            intrinsics, distortions = lenses[cam_idx]
+            pixels = np.asarray(data["corners_2d"], dtype=np.float64).reshape(-1, 2)  # (K, 2)
+            normalized = cv2.undistortPoints(pixels.reshape(-1, 1, 2), intrinsics, distortions).reshape(-1, 2)  # (K, 2)
+            for corner_id, pixel, point in zip(data["ids"], pixels, normalized):
+                views.setdefault(int(corner_id), []).append((cam_idx, pixel, point))
+
+        for observations in views.values():
+            if len(observations) < 2:
+                continue
+            rows = []
+            for cam_idx, _, (x, y) in observations:
+                P = world_to_cam[cam_idx]
+                rows += [x * P[2] - P[0], y * P[2] - P[1]]
+            X = np.linalg.svd(np.asarray(rows))[2][-1]  # (4,)
+            if abs(X[3]) < 1e-12:
+                continue
+            X = X[:3] / X[3]  # (3,)
+            for cam_idx, pixel, _ in observations:
+                intrinsics, distortions = lenses[cam_idx]
+                projected = cv2.projectPoints(X[None], rvecs[cam_idx], world_to_cam[cam_idx][:, 3], intrinsics, distortions)[0].ravel()  # (2,)
+                sq_err[cam_idx] += float(np.sum((projected - pixel) ** 2))
+                counts[cam_idx] += 1
+
+    total = sum(counts.values())
+    rmse_global = float(np.sqrt(sum(sq_err.values()) / total)) if total else float("nan")
+    rmse_per_cam = {
+        name: float(np.sqrt(sq_err[cam_idx] / counts[cam_idx])) if counts.get(cam_idx) else float("nan")
+        for cam_idx, name in enumerate(camera_names)
+    }
+    return rmse_global, rmse_per_cam
 
 
 def _visualize_camera_graph(
@@ -2006,6 +1850,8 @@ def calibrate_hslu(
         - "error_histogram": histogram of per-point 3D errors.
         - "camera_pose_plot": path to the saved camera pose plot image.
         - "camera_graph_plot": path to the saved camera graph plot image.
+        - "rmse_pixels_global", "rmse_pixels_per_camera": reprojection error of the triangulated corners in
+          pixels, see :func:`triangulated_pixel_rmse`.
     """
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -2203,23 +2049,9 @@ def calibrate_hslu(
         f"{stats['rmse']:.4f} m",
         "debug",
     )
-    # 3D->2D reprojection RMSE in pixels (per camera and global)
-    rmse_px_global, rmse_px_per_cam = calibrator.compute_pixel_rmse(
-        per_cam_data=per_cam_data,
-        cam_dirs=cam_dirs,
-        camera_names=camera_names,
-    )
-    log(
-        f"[calibration::calibrate_hslu] 3D->2D reprojection RMSE (global): "
-        f"{rmse_px_global:.2f} px",
-        "debug",
-    )
-    for cam_name, v in rmse_px_per_cam.items():
-        log(
-            f"[calibration::calibrate_hslu] 3D->2D reprojection RMSE for {cam_name}: "
-            f"{v:.2f} px",
-            "debug",
-        )
+    rmse_px_global, rmse_px_per_cam = triangulated_pixel_rmse(per_cam_data, poses, cam_dirs_by_name, camera_names)
+    log(f"[calibration::calibrate_hslu] Triangulated reprojection RMSE: {rmse_px_global:.2f} px (global), "
+        + ", ".join(f"{cam_name}: {v:.2f} px" for cam_name, v in rmse_px_per_cam.items()), "info")
 
     # Plot camera poses (in 3D)
     pose_plot_path = out_dir_path / "camera_poses.png"
