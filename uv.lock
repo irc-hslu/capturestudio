@@ -85,6 +85,16 @@ wheels = [
 ]
 
 [[package]]
+name = "av"
+version = "19.0.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/23/01/76b6bf563fe907597cf58f10d10168e93fe588b6db9f2658db87e87efa7e/av-19.0.2.tar.gz", hash = "sha256:bebbc52598886480f4d861c575dc2b020785d6c04e1308680ddcc545e1b94c66", size = 4277157, upload-time = "2026-10-21T03:45:30.799Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/e1/7f/9f1237feb894afa472ef834aa1fbfe4d6398f28dc7e86a1b418650204c36/av-19.0.2-cp312-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:9c1da7aad0fa6c13b4a5c1e7985be0d13f8526a96284573acaf3d55ead6d3fe8", size = 34990159, upload-time = "2026-10-21T03:44:37.637Z" },
+    { url = "https://files.pythonhosted.org/packages/30/44/4de8c0ff5a5e25ceb0841efc0a4a7530a22d61800bc0cc19a1d03aa04358/av-19.0.2-cp312-abi3-musllinux_1_2_x86_64.whl", hash = "sha256:44d3faae747cf04a33f39db8ae983ff3d93adc864ee663bc186b25b686803c3e", size = 36014845, upload-time = "2026-10-21T03:44:49.64Z" },
+]
+
+[[package]]
 name = "billiard"
 version = "4.2.4"
 source = { registry = "https://pypi.org/simple" }
@@ -131,12 +141,33 @@ wheels = [
 ]
 
 [[package]]
+name = "caliscope"
+version = "0.13.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "av" },
+    { name = "numpy" },
+    { name = "opencv-python" },
+    { name = "pandas" },
+    { name = "platformdirs" },
+    { name = "rich" },
+    { name = "rtoml" },
+    { name = "scipy" },
+    { name = "typing-extensions" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/10/c6/b3e3eea1caa3e0d0a4de776a1da96ee4745cfde1d00064bcad77fdce2ebc/caliscope-0.13.0.tar.gz", hash = "sha256:7c54b8109245a0d89935e3985ad1746ce5a7c2d9ba089f50708a112f1d68d3a6", size = 674058, upload-time = "2026-12-02T13:51:10.144Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3d/93/435cb32cbc615080a4504243802cf59b39958246c99a67d59ed48eb2613f/caliscope-0.13.0-py3-none-any.whl", hash = "sha256:907318c47a693999ac439dc7d403e0bf30a139dd6587ee13d395fffa24b795cb", size = 542443, upload-time = "2026-12-02T13:51:07.122Z" },
+]
+
+[[package]]
 name = "capturestudio"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
     { name = "billiard" },
     { name = "cairosvg" },
+    { name = "caliscope" },
     { name = "cc-torch" },
     { name = "celery" },
     { name = "celery-types" },
@@ -202,6 +233,7 @@ dependencies = [
 requires-dist = [
     { name = "billiard" },
     { name = "cairosvg" },
+    { name = "caliscope", specifier = "==0.13.0" },
     { name = "cc-torch", git = "https://github.com/ronghanghu/cc_torch.git" },
     { name = "celery" },
     { name = "celery-types", specifier = ">=0.26.0" },
@@ -1996,6 +2028,16 @@ sdist = { url = "https://files.pythonhosted.org/packages/2e/43/25a8dcd3feedd7350
 wheels = [
     { url = "https://files.pythonhosted.org/packages/f4/1e/2c9096fc19d5fd084b0184ca2b651e659aa0a37e6fdbecf6ece47f147fe1/rpds_py-2026.5.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:b6825cc329b290e93c5f6a9be2393118a763f6ccf6abd83704e0c102ca583644", size = 376280, upload-time = "2026-05-28T11:59:21Z" },
     { url = "https://files.pythonhosted.org/packages/6a/c1/7d4c26f167f8c41501cc073d30ee22082b16ce358cf5b00ec97cbc7804ea/rpds_py-2026.5.1-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:4be8b1d2a705cc37d08256004e1d07de143fa0075c8e85a3df020b776f62b732", size = 582436, upload-time = "2026-05-28T11:59:28.11Z" },
+]
+
+[[package]]
+name = "rtoml"
+version = "0.14.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/da/fb/ef915d0c607fb92674b16e15792ed9d254c9db0b3fbbea90b7be46fe3e2b/rtoml-0.14.0.tar.gz", hash = "sha256:e0f95a59e3fac6394985d59ce18a0c06f2176f2eb9dec2fb8c1105febaf05c59", size = 97450, upload-time = "2026-10-12T00:17:15.369Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/f9/bac7fd5d3d2a72b0beb6f25973713c548123c02214a6b816811d143404f0/rtoml-0.14.0-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl", hash = "sha256:a10fa6f8c6068f7085a5dee28eb553e4995913770e0c7279727a1287d88dae1e", size = 354254, upload-time = "2026-10-12T00:16:14.969Z" },
+    { url = "https://files.pythonhosted.org/packages/fc/ac/919c043ec560d9dfe133622f886717ac28bd5ecf9756519d02866944a18c/rtoml-0.14.0-cp312-cp312-musllinux_1_1_x86_64.whl", hash = "sha256:5ce4656bb84937350a792ad98a324724f5fc91656ec8130e501d385b5a01727f", size = 565448, upload-time = "2026-10-12T00:16:19.636Z" },
 ]
 
 [[package]]

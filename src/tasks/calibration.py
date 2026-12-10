@@ -1,5 +1,4 @@
 import json
-import shutil
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
@@ -16,6 +15,7 @@ from utils.misc import PathUtils, log
 
 MAX_BOARD_RMSE = 0.040
 DEFAULT_CALIBRATION_PATTERN = 'charuco_6x4_a2'
+CAMERA_ARRAY_FILE = 'camera_array.toml'
 BOARD_SIZE_HINT = 'Measure one square on the printed board in cm and pass it, e.g. capture.submit --board-square-size-cm 9.5'
 
 
@@ -125,6 +125,82 @@ def load_charuco_board(calibration_pattern: str, square_size_cm: float) -> Tuple
     return charuco_board_from_config(board_config), board_config
 
 
+def load_sensor_intrinsics(cam_dir: Union[str, Path]) -> Tuple[np.ndarray, np.ndarray, Tuple[int, int]]:
+    """
+    Read the factory color intrinsics of a camera, as staged in its cache folder.
+
+    Calibration keeps these fixed and only solves for the camera poses.
+
+    Parameters
+    ----------
+    cam_dir : Union[str, Path]
+        The camera's cache folder, e.g. ``<session>/orbbec/cam01``, holding ``parameters/color_intri.npy``,
+        ``parameters/color_dist.npy`` and the ``color`` frames.
+
+    Returns
+    -------
+    Tuple[np.ndarray, np.ndarray, Tuple[int, int]]
+        The (3, 3) camera matrix, the five OpenCV distortion coefficients (k1, k2, p1, p2, k3) and the image size as
+        (width, height).
+    """
+    cam_dir = Path(cam_dir)
+    intrinsics = np.load(str(cam_dir / 'parameters' / 'color_intri.npy')).astype(np.float64)  # (3, 3)
+    distortions = np.load(str(cam_dir / 'parameters' / 'color_dist.npy')).astype(np.float64).ravel()  # (8,)
+    if np.any(distortions[5:] != 0):
+        log(f'[calibration::load_sensor_intrinsics] {cam_dir.name}: dropping the rational distortion terms {distortions[5:].tolist()}, '
+            f'the calibration stores k1, k2, p1, p2 and k3 only', 'warning')
+    first_frame = min((cam_dir / 'color').glob('*.jpg'), key=lambda p: p.stem, default=None)
+    if first_frame is None:
+        raise RuntimeError(f"No color frames in {cam_dir / 'color'} to read the image size from")
+    height, width = cv2.imread(str(first_frame), cv2.IMREAD_GRAYSCALE).shape  # (H, W)
+    return intrinsics, distortions[:5], (width, height)
+
+
+def write_camera_array(out_dir: Union[str, Path], poses: Dict[str, np.ndarray], cam_dirs: Dict[str, Union[str, Path]]) -> Path:
+    """
+    Store a calibration where reconstruction reads it: ``camera_array.toml`` in the method's ``__calib__`` folder.
+
+    Every calibration method writes the same file: per camera, the fixed sensor intrinsics and the solved pose, in the
+    Caliscope camera array layout read by ``utils.calib.CaliscopeReader``. The session's cached floor plane is removed,
+    since it was estimated with the previous poses.
+
+    Parameters
+    ----------
+    out_dir : Union[str, Path]
+        The method's calibration folder, e.g. ``<session>/__calib__/hslu``.
+    poses : Dict[str, np.ndarray]
+        Camera name (e.g. "cam01") to its (4, 4) world-to-camera transform, in meters.
+    cam_dirs : Dict[str, Union[str, Path]]
+        Camera name to its cache folder, where the sensor intrinsics are read from.
+
+    Returns
+    -------
+    Path
+        The written ``camera_array.toml``.
+    """
+    from utils.calib import CalibrationData
+    out_dir = Path(out_dir)
+    cameras = {}
+    for cam_name, T_wc in sorted(poses.items()):
+        T_wc = np.asarray(T_wc, dtype=np.float64)  # (4, 4)
+        intrinsics, distortions, size = load_sensor_intrinsics(cam_dirs[cam_name])
+        cam_id = int(cam_name.removeprefix('cam'))
+        cameras[str(cam_id)] = dict(
+            cam_id=cam_id,
+            size=list(size),
+            matrix=intrinsics.tolist(),
+            distortions=distortions.tolist(),
+            rotation=cv2.Rodrigues(T_wc[:3, :3])[0].ravel().tolist(),
+            translation=T_wc[:3, 3].tolist(),
+        )
+    toml_path = out_dir / CAMERA_ARRAY_FILE
+    out_dir.mkdir(parents=True, exist_ok=True)
+    PathUtils.write_file(toml_path, toml.dumps(dict(cameras=cameras)).encode())
+    (out_dir.parent / CalibrationData.FLOOR_PLANE_CACHE_NAME).unlink(missing_ok=True)
+    log(f'[calibration::write_camera_array] Wrote {len(cameras)} cameras to {toml_path}', 'debug')
+    return toml_path
+
+
 @dataclass
 class CameraObservation3D:
     """3D observation of a ChArUco board from a single camera and frame.
@@ -229,12 +305,12 @@ def _depth_to_3d(intrinsics: np.ndarray, corners_2d: np.ndarray, depths: np.ndar
 
 
 @app.task(name="calibration.detect_corners_2d", base=AutoRetryTask)
-def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, total_detections: int = -1, board_square_size_cm: Optional[float] = None, force: bool = False):
-    """Detect full ChArUco boards in color images and store 2D corners.
+def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, total_detections: int = -1, board_square_size_cm: Optional[float] = None, min_corners: Optional[int] = None, force: bool = False):
+    """Detect ChArUco boards in color images and store 2D corners.
 
     For each color image in `color_dir`, this task creates a JSON file with
-    the same stem in `out_dir`. If detection is successful (all board corners
-    detected and detection limit not exceeded), the JSON contains:
+    the same stem in `out_dir`. If detection is successful (at least `min_corners`
+    board corners detected and detection limit not exceeded), the JSON contains:
     - ids: list of corner ids
     - corners_2d: list of [u, v] pixel coordinates
     - board: dict with board configuration parameters
@@ -254,6 +330,8 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
         all successful detections are stored.
     board_square_size_cm : float, optional
         Measured square size of the printed board in centimeters, if not recorded at capture time or to correct it.
+    min_corners : int, optional
+        Fewest corners for a detection to count. Defaults to the whole board, as needed by HSLU calibration.
     force : bool, optional
         Detect again in frames that already have a detection file.
     """
@@ -270,6 +348,7 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
 
     board, board_config = load_charuco_board(*load_session_board(session_metadata_path, board_square_size_cm))
     board_num_corners = int(np.asarray(board.getChessboardCorners()).shape[0])
+    min_corners = board_num_corners if min_corners is None else int(min_corners)
     detector = cv2.aruco.CharucoDetector(board)
     det_count = 0
     for color_path in color_files:
@@ -288,7 +367,7 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
 
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)  # (H, W)
         charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
-        if charuco_ids is None or charuco_corners is None or charuco_ids.shape[0] != board_num_corners:
+        if charuco_ids is None or charuco_corners is None or charuco_ids.shape[0] < min_corners:
             write_detection(json_path, {})
             continue
 
@@ -1870,7 +1949,6 @@ def calibrate_hslu(
         out_dir: str,
         min_cams_per_cluster: int = 2,
         min_clusters: int = 20,
-        caliscope_toml_path: Optional[str] = None,
         force: bool = False,
         rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None,
 ):
@@ -1893,6 +1971,8 @@ def calibrate_hslu(
       cams are used to propagate initial poses).
     - Outputs camera poses, RMSE statistics, histogram of 3D errors, a camera
       pose plot, and a camera graph plot.
+    - Writes the poses with the sensor intrinsics to ``camera_array.toml`` in
+      `out_dir`, the file reconstruction reads (see :func:`write_camera_array`).
 
     Parameters
     ----------
@@ -1930,6 +2010,7 @@ def calibrate_hslu(
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
     calib_path = out_dir_path / "calibration.json"
+    cam_dirs_by_name = {Path(d).parent.name: Path(d).parent for d in all_corner_3d_dirs}
 
     # If calibration exists and force is False, return the existing result
     if calib_path.exists() and not force:
@@ -1937,6 +2018,8 @@ def calibrate_hslu(
             with open(calib_path, "r") as f:
                 existing = json.load(f)
             log(f"[calibration::calibrate_hslu] Using existing calibration at {calib_path}", "debug")
+            if not (out_dir_path / CAMERA_ARRAY_FILE).is_file():
+                write_camera_array(out_dir_path, {name: np.asarray(T_wc) for name, T_wc in existing["poses"].items()}, cam_dirs_by_name)
             return existing
         except json.JSONDecodeError:
             log(f"[calibration::calibrate_hslu] Existing calibration.json at {calib_path} is invalid. Recomputing.", "warning")
@@ -2152,256 +2235,152 @@ def calibrate_hslu(
         "rmse_pixels_global": rmse_px_global,
         "rmse_pixels_per_camera": rmse_px_per_cam,
     }
-    with open(calib_path, "w") as f:
-        json.dump(result, f, indent=2)
+    write_camera_array(out_dir_path, poses, cam_dirs_by_name)
+    PathUtils.write_file(calib_path, json.dumps(result, indent=2).encode())
     log(f"[calibration::calibrate_hslu] Calibration completed and saved to {calib_path}", "debug")
-
-    if caliscope_toml_path is not None:
-        cfg_path = Path(caliscope_toml_path)
-        if not cfg_path.exists():
-            log(
-                f"[calibration::calibrate_hslu] Caliscope config TOML not found at "
-                f"{cfg_path}, skipping override.",
-                "warning",
-            )
-        else:
-            try:
-                cfg = toml.load(str(cfg_path))
-            except Exception as e:
-                log(
-                    f"[calibration::calibrate_hslu] Failed to load Caliscope TOML at "
-                    f"{cfg_path}: {e}. Skipping override.",
-                    "warning",
-                )
-                cfg = None
-
-            if cfg is not None:
-                for cam_name, T_wc in poses.items():
-                    # cam_name is e.g. "cam01" -> section "cam_1"
-                    digits = "".join(ch for ch in cam_name if ch.isdigit())
-                    if not digits:
-                        log(
-                            f"[calibration::calibrate_hslu] Could not parse index from "
-                            f"camera name '{cam_name}', skipping.",
-                            "warning",
-                        )
-                        continue
-                    cam_idx = int(digits)
-                    section = f"cam_{cam_idx}"
-
-                    if section not in cfg:
-                        log(
-                            f"[calibration::calibrate_hslu] Section '{section}' not "
-                            f"found in Caliscope config, skipping.",
-                            "warning",
-                        )
-                        continue
-
-                    T_wc = np.asarray(T_wc, dtype=np.float64)
-                    # Convert world->camera to camera->world for config
-                    # T_cw = np.linalg.inv(T_wc)
-                    T_cw = T_wc
-                    R_cw = T_cw[:3, :3]
-                    t_cw = T_cw[:3, 3]
-
-                    rvec, _ = cv2.Rodrigues(R_cw)
-                    rvec = rvec.flatten()
-
-                    cfg[section]["translation"] = t_cw.astype(float).tolist()
-                    cfg[section]["rotation"] = rvec.astype(float).tolist()
-
-                try:
-                    with open(cfg_path, "w") as f:
-                        toml.dump(cfg, f)
-                    log(
-                        f"[calibration::calibrate_hslu] Updated Caliscope config "
-                        f"extrinsics at {cfg_path}",
-                        "debug",
-                    )
-                except Exception as e:
-                    log(
-                        f"[calibration::calibrate_hslu] Failed to write Caliscope "
-                        f"config TOML at {cfg_path}: {e}",
-                        "warning",
-                    )
 
     return result
 
 
-@app.task(name="calibration.generate_caliscope_config", base=AutoRetryTask)
-def generate_caliscope_config(capturestudio_cache_root: str, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None):
+@app.task(name="calibration.calibrate_caliscope", base=AutoRetryTask)
+def calibrate_caliscope(*all_corner_2d_dirs: str, out_dir: str, frame_step: int = 1, min_frames: int = 10, force: bool = False):
     """
-    Generate a configuration file for Caliscope-based calibration from a Capture Studio session directory.
+    Calibrate the camera poses with Caliscope, headless, from the ChArUco corners found in the synchronized color frames.
+
+    The intrinsics are not calibrated: every camera keeps its factory intrinsics and distortion, and Caliscope only
+    solves for the poses. Partly visible boards are used too. Caliscope estimates the initial poses with PnP on the board and refines them with bundle
+    adjustment on the reprojection error. The worst 2.5% of the observations per camera are then dropped and the
+    adjustment is run again. Depth is not used, so cameras recording color only can be calibrated.
+
+    The result follows the HSLU conventions: the world frame is the frame of the first calibrated camera (lowest index)
+    and units are meters. The metric scale comes from the measured board: after the adjustment, the scene is scaled so
+    that the triangulated boards match the printed board size (median over frames). Like the HSLU result, the floor is
+    not part of the calibration; reconstruction estimates it later.
 
     Parameters
     ----------
-    capturestudio_cache_root: str
-        Path to the session folder containing camera directories, e.g. "/root/CAPTURESTUDIO_CACHE/Vlad_1_Calib_1".
-    rotate: Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180'], optional
-        If provided, the intrinsic parameters will be rotated accordingly. `rotate` is the rotation needed to *unrotate* the inputs so that the (physical) floor is at the bottom of the image and the ceiling at the top.
-    board_square_size_cm: float, optional
-        Measured square size of the printed board in centimeters, if not recorded at capture time or to correct it.
+    *all_corner_2d_dirs : str
+        Per camera, the folder of corner JSON files written by :func:`detect_corners_2d`, e.g.
+        ``<session>/orbbec/cam01/color_corners_partial``. Partial boards need at least 6 corners for PnP. Files are matched across cameras by their order, which holds once the
+        frames are synchronized. The camera's cache folder is the parent of this folder.
+    out_dir : str
+        Calibration folder, e.g. ``<session>/__calib__/caliscope``. Receives ``camera_array.toml`` (read by
+        reconstruction) and ``calibration.json`` (poses and error statistics).
+    frame_step : int, optional
+        Use every n-th synchronized frame.
+    min_frames : int, optional
+        Fewest frames in which at least two cameras see the board.
+    force : bool, optional
+        Calibrate again even if ``out_dir`` already holds a calibration.
+
+    Returns
+    -------
+    dict
+        With ``poses`` (camera name to its 4x4 world-to-camera transform), the reprojection RMSE in pixels overall
+        (``rmse_pixels_global``) and per camera (``rmse_pixels_per_camera``), the number of frames and of board
+        detections used, the applied scale correction and the remaining board scale error in mm.
     """
-    # Define output directory for caliscope-based calibration
-    capturestudio_cache_root = Path(capturestudio_cache_root)
-    caliscope_dir = capturestudio_cache_root / '__calib__' / 'caliscope'
-    caliscope_dir.mkdir(parents=True, exist_ok=True)
+    import pandas as pd
+    from caliscope.api import CameraArray, CameraData, CaptureVolume, ImagePoints
+    from caliscope.core.alignment import SimilarityTransform, apply_similarity_transform, estimate_similarity_transform
 
-    # 1) camera_array.toml
-    cam_array_file = caliscope_dir / 'camera_array.toml'
-    if not cam_array_file.exists():
-        cam_array_config = {}
+    out_dir_path = Path(out_dir)
+    calib_path = out_dir_path / 'calibration.json'
+    if calib_path.is_file() and (out_dir_path / CAMERA_ARRAY_FILE).is_file() and not force:
+        try:
+            existing = json.loads(calib_path.read_text())
+            log(f'[calibration::calibrate_caliscope] Using existing calibration at {calib_path}', 'debug')
+            return existing
+        except json.JSONDecodeError:
+            log(f'[calibration::calibrate_caliscope] Existing {calib_path} is invalid. Recomputing.', 'warning')
+    if len(all_corner_2d_dirs) < 2:
+        raise ValueError('At least two cameras are required for calibration.')
 
-        # Load camera profiles
-        cam_count = 0
-        for cam_dir in sorted(capturestudio_cache_root.glob('orbbec/cam*'), key=lambda x: int(x.name.replace('orbbec/cam', '').replace('cam', ''))):
-            if not cam_dir.is_dir():
+    cam_dirs = {Path(d).parent.name: Path(d).parent for d in all_corner_2d_dirs}
+    cam_ids = {cam_name: int(cam_name.removeprefix('cam')) for cam_name in cam_dirs}
+    per_cam_files = {cam_name: sorted(Path(d).glob('*.json'), key=lambda p: p.stem) for cam_name, d in zip(cam_dirs, all_corner_2d_dirs)}
+    num_frames = {len(files) for files in per_cam_files.values()}
+    if len(num_frames) != 1 or 0 in num_frames:
+        raise RuntimeError(f'All cameras must have the same, non-zero number of corner files (are the frames synchronized?): '
+                           f'{ {cam_name: len(files) for cam_name, files in per_cam_files.items()} }')
+
+    board_points = None
+    rows = []
+    frames_used = 0
+    for frame_idx in range(0, num_frames.pop(), int(frame_step)):
+        detections = {}
+        for cam_name, files in per_cam_files.items():
+            try:
+                detection = json.loads(files[frame_idx].read_text())
+            except json.JSONDecodeError:
                 continue
-            cam_idx_s1 = int(cam_dir.name.replace('orbbec/cam', '').replace('cam', ''))
-            color_dist = np.load(str(cam_dir / 'parameters' / 'color_dist.npy'))
-            color_intri = np.load(str(cam_dir / 'parameters' / 'color_intri.npy'))
-            first_frame = sorted(cam_dir.glob('color/*.jpg'), key=lambda x: int(x.stem))[0]
-            first_frame_size_hw = tuple(cv2.imread(str(first_frame), cv2.IMREAD_UNCHANGED).shape[:2])
-            if rotate is not None:
-                height, width = first_frame_size_hw  # (H, W)
+            if detection.get('ids'):
+                detections[cam_name] = detection
+        if len(detections) < 2:
+            continue
+        if board_points is None:
+            board_points = np.asarray(charuco_board_from_config(next(iter(detections.values()))['board']).getChessboardCorners(), dtype=np.float64)  # (K, 3)
+        frames_used += 1
+        for cam_name, detection in detections.items():
+            ids = np.asarray(detection['ids'], dtype=int)  # (K,)
+            corners_2d = np.asarray(detection['corners_2d'], dtype=np.float64)  # (K, 2)
+            rows.append(pd.DataFrame(dict(
+                sync_index=frame_idx, cam_id=cam_ids[cam_name], object_id=0, keypoint_id=ids,
+                img_loc_x=corners_2d[:, 0], img_loc_y=corners_2d[:, 1],
+                obj_loc_x=board_points[ids, 0], obj_loc_y=board_points[ids, 1], obj_loc_z=board_points[ids, 2],
+            )))
+    if frames_used < int(min_frames):
+        raise RuntimeError(f'Only {frames_used} frames show the board in at least two cameras (need {min_frames}).')
+    image_points = ImagePoints(pd.concat(rows, ignore_index=True))
+    log(f'[calibration::calibrate_caliscope] {len(rows)} board detections in {frames_used} frames from {len(cam_dirs)} cameras', 'debug')
 
-                # Update the intrinsic parameters (upper-triangular form) for the rotation applied to the images.
-                # Note: This keeps K upper-triangular; resulting 3D will generally be rotated about camera Z accordingly.
-                color_intri = color_intri.astype(np.float64, copy=False)
+    cameras = {}
+    for cam_name, cam_dir in cam_dirs.items():
+        intrinsics, distortions, size = load_sensor_intrinsics(cam_dir)
+        cameras[cam_ids[cam_name]] = CameraData(cam_id=cam_ids[cam_name], size=size, matrix=intrinsics, distortions=distortions)
+    volume = CaptureVolume.bootstrap(image_points, CameraArray(cameras)).optimize()
+    log(f'[calibration::calibrate_caliscope] Bundle adjustment RMSE: {volume.reprojection_report.overall_rmse:.3f} px', 'debug')
+    volume = volume.filter_by_percentile_error(2.5).optimize()
+    report = volume.reprojection_report
+    log(f'[calibration::calibrate_caliscope] RMSE after dropping the worst 2.5% observations: {report.overall_rmse:.3f} px', 'debug')
 
-                fx = float(color_intri[0, 0])
-                fy = float(color_intri[1, 1])
-                cx = float(color_intri[0, 2])
-                cy = float(color_intri[1, 2])
+    posed = volume.camera_array.posed_cameras
+    unposed = sorted(cam_name for cam_name, cam_id in cam_ids.items() if cam_id not in posed)
+    if len(posed) < 2:
+        raise RuntimeError(f'Caliscope could only place {len(posed)} camera(s); cameras without a pose: {unposed}')
+    if unposed:
+        log(f'[calibration::calibrate_caliscope] No shared board views place {unposed} with the other cameras; they are left out', 'warning')
 
-                if rotate == "90_CLOCKWISE":
-                    # Image mapping: u' = (H-1) - v ; v' = u
-                    # Upper-triangular K' parameters:
-                    # fx' = fy, fy' = fx
-                    # cx' = (H-1) - cy, cy' = cx
-                    fx_p = fy
-                    fy_p = fx
-                    cx_p = (height - 1.0) - cy
-                    cy_p = cx
-                    new_w, new_h = height, width
+    world_df = volume.world_points.df
+    obj_df = image_points.df.drop_duplicates(subset=['sync_index', 'keypoint_id'])
+    board_df = world_df.merge(obj_df, on=['sync_index', 'object_id', 'keypoint_id'])
+    board_scales = [
+        estimate_similarity_transform(frame[['x_coord', 'y_coord', 'z_coord']].to_numpy(), frame[['obj_loc_x', 'obj_loc_y', 'obj_loc_z']].to_numpy()).scale
+        for _, frame in board_df.groupby('sync_index') if len(frame) >= 3
+    ]
+    scale = float(np.median(board_scales))
+    root = posed[min(posed)]
+    to_root = SimilarityTransform(rotation=np.asarray(root.rotation, dtype=np.float64), translation=scale * np.asarray(root.translation, dtype=np.float64), scale=scale)
+    camera_array, world_points = apply_similarity_transform(volume.camera_array, volume.world_points, to_root)
+    volume = CaptureVolume(camera_array=camera_array, image_points=volume.image_points, world_points=world_points)
+    scale_report = volume.compute_volumetric_scale_accuracy()
+    log(f'[calibration::calibrate_caliscope] Scale correction x{scale:.5f} from {len(board_scales)} boards; '
+        f'remaining board distance RMSE {scale_report.pooled_rmse_mm:.2f} mm', 'debug')
 
-                elif rotate == "90_COUNTERCLOCKWISE":
-                    # Image mapping: u' = v ; v' = (W-1) - u
-                    # Upper-triangular K' parameters:
-                    # fx' = fy, fy' = fx
-                    # cx' = cy, cy' = (W-1) - cx
-                    fx_p = fy
-                    fy_p = fx
-                    cx_p = cy
-                    cy_p = (width - 1.0) - cx
-                    new_w, new_h = height, width
-
-                elif rotate == "180":
-                    # Image mapping: u' = (W-1) - u ; v' = (H-1) - v
-                    # Upper-triangular K' parameters:
-                    # fx' = fx, fy' = fy
-                    # cx' = (W-1) - cx, cy' = (H-1) - cy
-                    fx_p = fx
-                    fy_p = fy
-                    cx_p = (width - 1.0) - cx
-                    cy_p = (height - 1.0) - cy
-                    new_w, new_h = width, height
-
-                else:
-                    raise ValueError(f"Unsupported rotate value: {rotate!r}")
-                color_intri = np.array(
-                    [[fx_p, 0.0, cx_p],
-                     [0.0, fy_p, cy_p],
-                     [0.0, 0.0, 1.0]],
-                    dtype=np.float32
-                )
-                first_frame_size_hw = (new_h, new_w)
-
-            cam_array_config[f'cameras.{cam_idx_s1}'] = dict(
-                cam_id=cam_idx_s1,
-                physical_index=cam_idx_s1 - 1,
-                rotation_count=0,
-                error=0.01,
-                grid_count=20,
-                size=(first_frame_size_hw[1], first_frame_size_hw[0]),  # width, height
-                matrix=color_intri.tolist(),  # 3x3 list
-                distortions=color_dist.tolist()[:5],  # k1, k2, p1, p2, k3
-            )
-            cam_count += 1
-
-        with open(cam_array_file, mode="w") as f:
-            toml.dump(cam_array_config, f)
-        log(f"[calibration::generate_caliscope_config] Generated camera config file at {cam_array_file}", 'debug')
-
-    # 2) Targets / intrinsic_charuco.toml
-    Path(caliscope_dir / 'calibration' / 'targets').mkdir(parents=True, exist_ok=True)
-    if not (caliscope_dir / 'calibration' / 'targets' / 'intrinsic_charuco.toml').is_file():
-        charuco_profile = load_charuco_profile(*load_session_board(capturestudio_cache_root / 'orbbec' / 'session_metadata.json', board_square_size_cm))
-        with open(caliscope_dir / 'calibration' / 'targets' / 'intrinsic_charuco.toml', 'w') as fp:
-            toml.dump(charuco_profile, fp)
-        log(f"[calibration.generate_caliscope_config] Charuco configuration file generated to {caliscope_dir / 'calibration' / 'targets' / 'intrinsic_charuco.toml'}", 'debug')
-
-    # 3) Targets / config.toml
-    if not (caliscope_dir / 'calibration' / 'targets' / 'config.toml').is_file():
-        targets_config = dict(
-            intrinsic_target_type="charuco",
-            extrinsic_target_type="charuco",
-            extrinsic_charuco_same_as_intrinsic=True
-        )
-        with open(caliscope_dir / 'calibration' / 'targets' / 'config.toml', 'w') as f:
-            toml.dump(targets_config, f)
-        log(f"[calibration.generate_caliscope_config] targets/config.toml generated to {caliscope_dir / 'calibration' / 'targets' / 'config.toml'}", 'debug')
-
-    return True
-
-
-@app.task(name="calibration.generate_caliscope_videos", base=AutoRetryTask)
-def generate_caliscope_videos(capturestudio_cache_root: str, cam_name: str, start_offset: int = 0, total_frames: int = -1, fps: int = 30, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None):
-    """
-    Generate videos for Caliscope-based calibration from a Capture Studio session directory.
-    ATTN: Assumes that the frames have already been synchronized.
-
-    Parameters
-    ----------
-    capturestudio_cache_root: str
-        Path to the session folder containing camera directories, e.g. "/root/CAPTURESTUDIO_CACHE/Vlad_1_Calib_1".
-    cam_name : str
-        The camera dir name, e.g. "cam01".
-    start_offset : int
-        The starting index of the color frames to process. Default is 0.
-    total_frames : int
-        The total number of color frames to process. If -1, all frames from the start offset will be processed.
-    fps : int
-        The frame rate for the output videos. Default is 30.
-    rotate: Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180'], optional
-        If provided, the videos will be rotated accordingly.
-    """
-    # Define output directory for caliscope-based calibration
-    capturestudio_cache_root = Path(capturestudio_cache_root)
-    caliscope_dir = capturestudio_cache_root / '__calib__' / 'caliscope'
-    caliscope_dir.mkdir(parents=True, exist_ok=True)
-    extrinsic_videos_dir = caliscope_dir / 'calibration' / 'extrinsic'
-    extrinsic_videos_dir.mkdir(parents=True, exist_ok=True)
-    intrinsic_videos_dir = caliscope_dir / 'calibration' / 'intrinsic'
-    intrinsic_videos_dir.mkdir(parents=True, exist_ok=True)
-
-    # 2) Generate caliscope videos
-    cam_dir = capturestudio_cache_root / 'orbbec' / cam_name
-    cam_idx_s1 = int(cam_dir.name.replace('orbbec/cam', '').replace('cam', ''))
-    cam_color_dir = cam_dir / 'color'
-    assert cam_color_dir.exists() and cam_color_dir.is_dir(), f"Color directory {cam_color_dir} does not exist"
-    if total_frames < 0:
-        total_frames = len(list(cam_color_dir.glob('*.jpg'))) - start_offset
-    video_path = extrinsic_videos_dir / f'cam_{cam_idx_s1}.mp4'
-    if video_path.exists() and PathUtils.verify_file(video_path):
-        log(f"[calibration.generate_caliscope_videos] \tCaliscope video already exists at {video_path}. Skipping video generation.", 'debug')
-        return True
-
-    # Create video
-    from preprocessing.generate_video import frames_to_video
-    written_video_path = frames_to_video(cam_color_dir, start_offset=start_offset, total_frames=total_frames, fps=fps, rotate=rotate)
-    # move to extrinsic_videos_dir
-    shutil.move(written_video_path, video_path)
-    # copy to intrinsic_videos_dir
-    shutil.copy(extrinsic_videos_dir / f'cam_{cam_idx_s1}.mp4', intrinsic_videos_dir / f'cam_{cam_idx_s1}.mp4')
-    return True
+    cam_names = {cam_id: cam_name for cam_name, cam_id in cam_ids.items()}
+    poses = {cam_names[cam_id]: camera.transformation.astype(np.float64) for cam_id, camera in sorted(camera_array.posed_cameras.items())}
+    write_camera_array(out_dir_path, poses, cam_dirs)
+    result = dict(
+        poses={cam_name: T_wc.tolist() for cam_name, T_wc in poses.items()},
+        rmse_pixels_global=float(report.overall_rmse),
+        rmse_pixels_per_camera={cam_names[cam_id]: float(rmse) for cam_id, rmse in report.by_camera.items()},
+        num_frames=frames_used,
+        num_board_detections=len(rows),
+        num_observations=int(report.n_observations_matched),
+        scale_correction=scale,
+        board_distance_rmse_mm=float(scale_report.pooled_rmse_mm),
+        cameras_without_pose=unposed,
+    )
+    PathUtils.write_file(calib_path, json.dumps(result, indent=2).encode())
+    log(f'[calibration::calibrate_caliscope] Calibration completed and saved to {calib_path}', 'debug')
+    return result

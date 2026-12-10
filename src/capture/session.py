@@ -667,42 +667,71 @@ class SyncedSession:
         self._pipeline.stages.append(sync_stage)
         return self
 
-    def calibrate(self, calibration_method: Literal['Caliscope', 'MultiCamCalib', 'HSLU'], start_offset: int = 0, total_frames: int = -1, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None) -> 'SyncedSession':
-        if calibration_method == 'Caliscope':
-            video_generation_tasks = [
-                TaskSpec(
-                    name='calibration.generate_caliscope_videos',
-                    kwargs=dict(
-                        capturestudio_cache_root=str(self.capturestudio_cache_path),
-                        cam_name=PathUtils.cache_cam_name(nas_cam_folder.name),
-                        start_offset=start_offset,
-                        total_frames=total_frames,
-                        fps=30,
-                        rotate=rotate
+    def calibrate(self, calibration_method: Literal['hslu', 'caliscope'], start_offset: int = 0, total_frames: int = -1, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None) -> 'SyncedSession':
+        """
+        Add the calibration stages: board corner detection on the synchronized frames, then the camera poses.
+
+        Both methods keep the factory intrinsics and write ``__calib__/<method>/camera_array.toml``, which
+        reconstruction reads.
+
+        Parameters
+        ----------
+        calibration_method : Literal['hslu', 'caliscope']
+            "hslu" lifts the corners to 3D with depth, so every camera must record depth. "caliscope" uses the 2D
+            corners only. Case is ignored.
+        start_offset : int, optional
+            Unused, kept for older callers.
+        total_frames : int, optional
+            Unused, kept for older callers.
+        rotate : Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180'], optional
+            Not supported by Caliscope calibration; ignored by HSLU calibration.
+        board_square_size_cm : float, optional
+            Measured square size of the printed board in centimeters, if not recorded at capture time or to correct it.
+
+        Returns
+        -------
+        SyncedSession
+        """
+        calibration_method = calibration_method.lower()
+        if calibration_method == 'caliscope':
+            if rotate is not None:
+                raise NotImplementedError('Caliscope calibration does not support rotated captures')
+            corner_tasks = []
+            all_corner_2d_dirs = []
+            for nas_cam_folder in self.staged_cam_folders:
+                cam_dir = self.cam_dir(nas_cam_folder.name)
+                corner_tasks.append(
+                    TaskSpec(
+                        name='calibration.detect_corners_2d',
+                        kwargs=dict(
+                            color_dir=str(cam_dir / 'color'),
+                            session_metadata_path=str(self.capturestudio_cache_path / 'orbbec' / 'session_metadata.json'),
+                            out_dir=str(cam_dir / 'color_corners_partial'),
+                            total_detections=-1,
+                            board_square_size_cm=board_square_size_cm,
+                            min_corners=6,
+                        )
                     )
                 )
-                for nas_cam_folder in self.staged_cam_folders
-            ]
-            config_generation_task = TaskSpec(
-                name='calibration.generate_caliscope_config',
-                kwargs=dict(
-                    capturestudio_cache_root=str(self.capturestudio_cache_path),
-                    rotate=rotate,
-                    board_square_size_cm=board_square_size_cm,
+                all_corner_2d_dirs.append(str(cam_dir / 'color_corners_partial'))
+            self._pipeline.stages.append(Stage(name='preprocess_for_calibration', parts=corner_tasks))
+            self._pipeline.stages.append(
+                Stage(
+                    name='calibrate_caliscope',
+                    parts=[
+                        TaskSpec(
+                            name='calibration.calibrate_caliscope',
+                            args=all_corner_2d_dirs,
+                            kwargs=dict(
+                                out_dir=str(self.capturestudio_cache_path / '__calib__' / 'caliscope'),
+                                force=False,
+                            )
+                        )
+                    ]
                 )
             )
-            calibration_tasks = GroupSpec(
-                parts=[config_generation_task, *video_generation_tasks]
-            )
 
-            calibration_stage = Stage(
-                name='calibrate',
-                parts=[calibration_tasks]
-            )
-
-            self._pipeline.stages.append(calibration_stage)
-
-        elif calibration_method.upper() == 'HSLU':
+        elif calibration_method == 'hslu':
             all_cam_tasks = []
             all_corner_3d_dirs = []
             for nas_cam_folder in self.nas_cam_folders:

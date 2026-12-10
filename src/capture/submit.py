@@ -28,7 +28,7 @@ def _parse_camera_indices(ctx, param, value):
 @click.command()
 @click.option("--capture-path", type=click.Path(exists=True, file_okay=False, path_type=Path), help="Local capture folder (out/Captures/<capture>). Skips the NAS and the capture workbook.")
 @click.option("--session-name", help="Session name from the capture workbook. With --capture-path it only names the session in the cache (default: the capture folder name).")
-@click.option("--calibrate", "calibration_method", type=click.Choice(["HSLU", "Caliscope"]), help="Treat the session as a calibration capture and calibrate it with this method.")
+@click.option("--calibrate", "calibration_method", type=click.Choice(["hslu", "caliscope"], case_sensitive=False), help="Treat the session as a calibration capture and calibrate it with this method.")
 @click.option("--board-square-size-cm", type=click.FloatRange(min=0, min_open=True), help="Square size measured on the printed calibration board, in cm. Needed when the capture did not record it, or to correct it.")
 @click.option("--calibration-session-name", help="Calibrated session to reconstruct with. Without it, processing stops after preprocessing.")
 @click.option("--cam-idx", callback=_parse_camera_indices, help="Comma-separated camera indices to reconstruct with, e.g. 4,5,7,8,9.")

@@ -3,7 +3,6 @@ from __future__ import annotations
 import copy
 import dataclasses
 import functools
-import importlib
 import json
 import math
 import pickle
@@ -618,6 +617,7 @@ class CalibrationData:
     floor_plane: Optional[CalibrationPlane] = None
 
     FLOOR_PLANE_CACHE_NAME = 'floor_plane.json'
+    CAMERA_ARRAY_METHODS = ('caliscope', 'hslu')
 
     def __len__(self) -> int:
         return len(self.intrinsics)
@@ -1123,6 +1123,27 @@ class CalibrationData:
 
     @classmethod
     def from_session(cls, session_path: Path, idx: Literal['all'] | List[int] = 'all', estimate_floor: bool = True) -> Union['CalibrationData', None]:
+        """
+        Read the calibration of a calibration session from its ``__calib__`` folder.
+
+        HSLU and Caliscope calibrations both write ``__calib__/<method>/camera_array.toml``; when a session holds both,
+        the most recently written one is used. Sessions calibrated with MultiCamCalib are read from
+        ``__calib__/multicamcalib``.
+
+        Parameters
+        ----------
+        session_path : Path
+            The calibration session in the CaptureStudio cache, or its name to look up under ``Captures_*``.
+        idx : Literal['all'] | List[int], optional
+            Positions of the cameras to keep, in camera index order.
+        estimate_floor : bool, optional
+            Also estimate the floor plane (cached in ``__calib__/floor_plane.json``).
+
+        Returns
+        -------
+        Union[CalibrationData, None]
+            The calibration, or None when the session has none.
+        """
         def ensure_rotmat_is_orthonormal(rotmat: torch.Tensor) -> torch.Tensor:
             U, _, V = torch.linalg.svd(rotmat)
             return U.T @ V
@@ -1146,13 +1167,16 @@ class CalibrationData:
 
         log(f"Reading calibration from capture session: {session_path}", 'info')
         calibration_dir = session_path / '__calib__'
-        if not calibration_dir.exists() or (not (calibration_dir / 'caliscope').exists() and not (calibration_dir / 'multicamcalib').exists()):
-            log(f"Calibration directory does not exist: {calibration_dir}", 'error')
+        camera_arrays = [f for method in cls.CAMERA_ARRAY_METHODS for f in [calibration_dir / method / 'camera_array.toml', calibration_dir / method / 'config.toml'] if f.is_file()]
+        if camera_arrays:
+            latest = max(camera_arrays, key=lambda f: f.stat().st_mtime)
+            log(f"Using the {latest.parent.name} calibration ({latest})", 'debug')
+            calib_reader = CaliscopeReader(session_path, which_calib_method=latest.parent.name)
+        elif (calibration_dir / 'multicamcalib').exists():
+            calib_reader = MultiCamCalibReader(session_path)
+        else:
+            log(f"No calibration found in {calibration_dir}", 'error')
             return None
-        # read calibration data
-        module = importlib.import_module('utils.calib')
-        method = 'Caliscope' if (calibration_dir / 'caliscope').exists() else 'MultiCamCalib'
-        calib_reader = getattr(module, f'{method}Reader')(session_path)
         calib_data = calib_reader.read()
         if idx == 'all':
             idx = list(range(len(calib_data)))
