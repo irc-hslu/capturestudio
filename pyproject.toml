@@ -28,6 +28,7 @@ dependencies = [
     "pillow",
     "plyfile",
     "pycocotools",
+    "opencv-python>=4.11",
     "pyorbbecsdk2",
     "pyrender",
     "python-dotenv",

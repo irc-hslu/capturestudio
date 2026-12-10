@@ -1441,7 +1441,7 @@ class StorageConsumer(Process):
 
             # inform NAS uploader
             if self.nas_buffer is not None:
-                if depth_width > 1 and depth_height > 1:
+                if self.use_depth and depth_width > 1 and depth_height > 1:
                     self.nas_buffer.write_frame(str(color_path), str(depth_path))
                 else:
                     self.nas_buffer.write_frame(str(color_path))
