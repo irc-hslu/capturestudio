@@ -1,0 +1,23 @@
+name: tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+jobs:
+  feature-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Install test dependencies
+        run: |
+          uv venv
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install pytest numpy opencv-python-headless h5py click python-dotenv pytz tqdm humanize pillow colorlog celery toml scipy pandas
+      - name: Run feature tests
+        run: uv run --no-project pytest -q tests
