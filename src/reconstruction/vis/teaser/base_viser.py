@@ -605,7 +605,7 @@ class CapturestudioVirtualDynamicForegroundViser(CapturestudioVirtualDynamicFore
                 closest_idx = list(set(closest_idx))
                 if len(closest_idx) == 3:
                     closest_idx = closest_idx[-2:]
-                image = blend_point_cloud([image[i] for i in closest_idx], target_w2c=target_w2c, voxel_size_m=0.006, angle_power=4.0, refine_registration='deformation_pyramid')
+                image = blend_point_cloud([image[i] for i in closest_idx], target_w2c=target_w2c, voxel_size_m=0.006, angle_power=4.0)
             elif self._blending_strategy.startswith('merge') and self._blending_strategy != 'merge:naive':
                 raise NotImplementedError
 

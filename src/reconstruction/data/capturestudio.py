@@ -543,7 +543,8 @@ class MultiSessionDataset(Dataset):
             if self.calibration_data.floor_plane is not None:
                 floor_wall_data = {
                     'floor_normal': self.calibration_data.floor_plane.normal.detach().cpu().numpy().astype(np.float64),
-                    'floor_offset': float(self.calibration_data.floor_plane.offset.detach().cpu().item())
+                    'floor_offset': float(self.calibration_data.floor_plane.offset.detach().cpu().item()),
+                    'wall_overshoot_m': trajectory_kwargs.pop('wall_overshoot_m', 2.0),
                 }
             else:
                 from reconstruction.primitive.pcd import RGBDImage

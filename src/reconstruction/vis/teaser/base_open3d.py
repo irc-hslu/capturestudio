@@ -246,7 +246,7 @@ class CapturestudioVirtualDynamicForegroundOpen3D(CapturestudioVirtualDynamicFor
                 if target_w2c is None:
                     target_w2c = image[self._active_cam_idx].extrinsic_w2c
                 closest_idx = list({max(0, self._active_cam_idx - 1), self._active_cam_idx})
-                image = blend_point_cloud([image[i] for i in closest_idx], target_w2c=target_w2c, voxel_size_m=0.006, angle_power=4.0, refine_registration='deformation_pyramid')
+                image = blend_point_cloud([image[i] for i in closest_idx], target_w2c=target_w2c, voxel_size_m=0.006, angle_power=4.0)
 
         if isinstance(image, GSImage):
             raise NotImplementedError("Gaussian Splatting is not supported in Open3D renderer yet.")

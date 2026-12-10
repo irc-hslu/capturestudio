@@ -246,7 +246,7 @@ class FrameCreator(metaclass=abc.ABCMeta):
                 satellite_frame = cv2.cvtColor(satellite_frame, cv2.COLOR_BGR2RGB)
             satellite_frames.append(satellite_frame)
             # metrics
-            if self.main_mode_modality == self.satellite_mode_modality == 'rgb' and assignment is not None and self.evaluator is not None and (i in assignment or (is_stereo and (i - 1) in assignment)):
+            if self.main_mode_modality == self.satellite_mode_modality == 'rgb' and assignment is not None and self.evaluator is not None and 'recon' in (self.main_mode_src, self.satellite_mode_src) and (i in assignment or (is_stereo and (i - 1) in assignment)):
                 if isinstance(gt_image, StereoImage):
                     gt_image = gt_image.split_lr()[0]
                 projected_image = satellite_image if self.satellite_mode_src == 'recon' else main_pcd.project(gt_image.intrinsic, gt_image.extrinsic_w2c, gt_image.image_size_hw, use_cache=True, is_c2w=False, point_size=2.0)
