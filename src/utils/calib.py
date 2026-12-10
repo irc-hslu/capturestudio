@@ -619,6 +619,34 @@ class CalibrationData:
 
     FLOOR_PLANE_CACHE_NAME = 'floor_plane.json'
 
+    def __len__(self) -> int:
+        return len(self.intrinsics)
+
+    @staticmethod
+    def cam_ids_to_indices_s0(cam_ids: Sequence[int], cam_names: Optional[Sequence[str]], num_cams: int) -> List[int]:
+        """
+        Map 1-based camera ids to positions in a calibration.
+
+        An id is matched against the number in each camera name (e.g. 'cam_03' -> 3). Ids without a match
+        fall back to ``id - 1``, clamped to the valid range.
+
+        Parameters
+        ----------
+        cam_ids : Sequence[int]
+            1-based camera ids.
+        cam_names : Optional[Sequence[str]]
+            Camera names of the calibration, or None to use the fallback for every id.
+        num_cams : int
+            Number of cameras in the calibration.
+
+        Returns
+        -------
+        List[int]
+            0-based positions in the calibration.
+        """
+        calib_cam_ids = [int(''.join(filter(str.isdigit, name.split('/')[-1]))) for name in (cam_names or [])]
+        return [calib_cam_ids.index(int(_)) if int(_) in calib_cam_ids else min(max(int(_) - 1, 0), num_cams - 1) for _ in cam_ids]
+
     def __getitem__(self, item) -> 'CalibrationData':
         # select index in transform arguments
         new_transforms = copy.deepcopy(self._preprocessing_transforms)
@@ -1055,8 +1083,8 @@ class CalibrationData:
         scale = max(tgt_h / src_h, tgt_w / src_w)
         new_h, new_w = int(round(src_h * scale)), int(round(src_w * scale))
         image_rs = cv2.resize(image, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        mask_rs = cv2.resize(mask, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-        depth_rs = None if depth is None else cv2.resize(depth, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+        mask_rs = cv2.resize(mask, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
+        depth_rs = None if depth is None else cv2.resize(depth, (new_w, new_h), interpolation=cv2.INTER_NEAREST)
         # center crop
         top, left = (new_h - tgt_h) // 2, (new_w - tgt_w) // 2
         bot, right = top + tgt_h, left + tgt_w

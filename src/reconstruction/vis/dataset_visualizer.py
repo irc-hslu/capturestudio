@@ -193,20 +193,25 @@ class DatasetVisualizer:
                 print(mean_metrics)
         # clean offscreen renderers
         from reconstruction.primitive.pcd import PixelPoints
-        for pyrender_renderer, pyrender_scene in PixelPoints.PYRENDER_RENDERER_CACHE.values():
-            pyrender_scene.clear()
-            if hasattr(pyrender_renderer, 'close'):
-                pyrender_renderer.close()
-            if hasattr(pyrender_renderer, 'delete'):
-                pyrender_renderer.delete()
-            else:
-                del pyrender_renderer
-            gc.collect()
-        for o3d_renderer in PixelPoints.O3D_VISUALIZER_CACHE.values():
-            if hasattr(o3d_renderer, 'scene') and hasattr(o3d_renderer.scene, 'clear_geometry'):
-                o3d_renderer.scene.clear_geometry()
-                del o3d_renderer
-            gc.collect()
+        for pyrender_renderer, pyrender_scene in list(PixelPoints.PYRENDER_RENDERER_CACHE.values()):
+            try:
+                pyrender_scene.clear()
+                if hasattr(pyrender_renderer, 'close'):
+                    pyrender_renderer.close()
+                if hasattr(pyrender_renderer, 'delete'):
+                    pyrender_renderer.delete()
+            except Exception:
+                pass
+        PixelPoints.PYRENDER_RENDERER_CACHE.clear()
+
+        for o3d_renderer in list(PixelPoints.O3D_VISUALIZER_CACHE.values()):
+            try:
+                if hasattr(o3d_renderer, 'scene') and hasattr(o3d_renderer.scene, 'clear_geometry'):
+                    o3d_renderer.scene.clear_geometry()
+            except Exception:
+                pass
+        PixelPoints.O3D_VISUALIZER_CACHE.clear()
+        gc.collect()
         return None
 
     @staticmethod

@@ -4,6 +4,7 @@ from typing import List, Literal, Union, Iterator, Tuple, Iterable, Dict, Sequen
 
 import cv2
 import numpy as np
+import open3d as o3d
 import torch
 from matplotlib import pyplot as plt
 from pytorch3d.renderer import look_at_view_transform
@@ -16,14 +17,17 @@ from utils.vis import VisUtils
 
 class CameraOrbit(metaclass=abc.ABCMeta):
     def __init__(self, gt_intrinsics: np.ndarray, gt_extrinsics_w2c: np.ndarray, gt_image_size_hw: Tuple[int, int], trajectory_idx: Union[Literal['all'], Sequence[int]] = 'all', reconstruction_idx: Union[Literal['all'], Sequence[int]] = 'all', num_points: int = 1_000, **trajectory_kwargs):
+        from utils.calib import CalibrationData
+        self.gt_cam_names = trajectory_kwargs.pop('gt_cam_names', None)
+        num_cams = gt_extrinsics_w2c.shape[0]
         if trajectory_idx == 'all':
-            trajectory_idx = list(range(gt_extrinsics_w2c.shape[0]))
+            trajectory_idx = list(range(num_cams))
         else:
-            trajectory_idx = [int(_) - 1 for _ in trajectory_idx]
+            trajectory_idx = CalibrationData.cam_ids_to_indices_s0(trajectory_idx, self.gt_cam_names, num_cams)
         if reconstruction_idx == 'all':
             reconstruction_idx = list(range(len(trajectory_idx)))
         else:
-            reconstruction_idx = [int(_) - 1 for _ in reconstruction_idx]
+            reconstruction_idx = CalibrationData.cam_ids_to_indices_s0(reconstruction_idx, self.gt_cam_names, num_cams)
         self.gt_intrinsics = gt_intrinsics
         self.gt_extrinsics_w2c = gt_extrinsics_w2c
         self.gt_image_size_hw = gt_image_size_hw
@@ -87,6 +91,62 @@ class CameraOrbit(metaclass=abc.ABCMeta):
             - assignment_middle: A dictionary mapping virtual camera indices to the middle ground truth camera indices.
         """
         raise NotImplementedError
+
+    @classmethod
+    def from_session(cls,
+                     calibration_session: Union[Path, str],
+                     calibration_method: Literal['MultiCamCalib', 'Caliscope'] = 'MultiCamCalib',
+                     reconstruction_idx: Union[Literal['all'], Sequence[int]] = 'all',
+                     image_size_hw: Optional[Tuple[int, int]] = None,
+                     calibration_data_from_folder: Optional[Path] = None,
+                     rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
+                     **trajectory_kwargs) -> 'CameraOrbit':
+        """
+        Create an orbit from a calibration session.
+
+        The calibration's floor plane and camera names are passed to the orbit unless given in ``trajectory_kwargs``.
+
+        Parameters
+        ----------
+        calibration_session : Union[Path, str]
+            Path to the calibration session directory.
+        calibration_method : Literal['MultiCamCalib', 'Caliscope']
+            Calibration method of the session. See `utils.calib.CalibrationData` for details.
+        reconstruction_idx : Union[Literal['all'], Sequence[int]]
+            Camera ids used for the virtual-to-gt camera assignment.
+        image_size_hw : Optional[Tuple[int, int]]
+            Size to resize the ground truth images to. If None, the original size is used.
+        calibration_data_from_folder : Optional[Path]
+            If given, load the calibration from this folder instead of the session.
+        rotate : Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']]
+            Rotation to apply to intrinsics to unrotate camera data.
+
+        Returns
+        -------
+        CameraOrbit
+            An instance of the calling orbit class.
+        """
+        from utils.calib import CalibrationData
+        if calibration_data_from_folder is None:
+            calibration_data = CalibrationData.from_session(calibration_session, estimate_floor=True)
+        else:
+            calibration_data = CalibrationData.from_session_folder(calibration_data_from_folder)
+        if calibration_data is None:
+            raise RuntimeError(f"Could not load calibration from {calibration_session}")
+        calibration_data = calibration_data.rotate(rotate)
+        if image_size_hw is not None:
+            calibration_data = calibration_data.resize(*image_size_hw)
+        if calibration_data.floor_plane is not None:
+            trajectory_kwargs.setdefault("floor_normal", calibration_data.floor_plane.normal.detach().cpu().numpy().astype(np.float64))
+            trajectory_kwargs.setdefault("floor_offset", float(calibration_data.floor_plane.offset.detach().cpu().item()))
+        trajectory_kwargs.setdefault("gt_cam_names", calibration_data.cam_names)
+        return cls(
+            gt_intrinsics=calibration_data.intrinsics.cpu().numpy(),
+            gt_extrinsics_w2c=calibration_data.extrinsics_w2c.cpu().numpy(),
+            reconstruction_idx=[int(_) for _ in reconstruction_idx] if not isinstance(reconstruction_idx, str) else reconstruction_idx,
+            gt_image_size_hw=(int(calibration_data.image_size[0][0]), int(calibration_data.image_size[0][1])),
+            **trajectory_kwargs
+        )
 
     def traverse(self, velocity: float, loop: bool = False, data_fps: float = 30, debug_mode: bool = False) -> Iterator[Tuple[np.ndarray, np.ndarray, int, int]]:
         """
@@ -828,56 +888,6 @@ class InterpolatedCameraOrbit(CameraOrbit):
         virtual_extrinsics_w2c[..., :3, 3] = virtual_w2c_t
         return virtual_intrinsics.cpu().numpy(), virtual_extrinsics_w2c.cpu().numpy(), mean_lookat_point.cpu().numpy(), mean_up_vector.cpu().numpy(), assignment_closest, assignment_middle
 
-    @classmethod
-    def from_session(cls,
-                     calibration_session: Union[Path, str],
-                     calibration_method: Literal['MultiCamCalib', 'Caliscope'] = 'MultiCamCalib',
-                     reconstruction_idx: Union[Literal['all'], Sequence[int]] = 'all',
-                     image_size_hw: Optional[Tuple[int, int]] = None,
-                     calibration_data_from_folder: Optional[Path] = None,
-                     rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
-                     **trajectory_kwargs) -> 'InterpolatedCameraOrbit':
-        """
-        Create an InterpolatedCameraOrbit instance from a calibration session directory.
-
-        Parameters
-        ----------
-        calibration_session : Union[Path, str]
-            Path to the calibration session directory.
-        calibration_method : Literal['MultiCamCalib', 'Caliscope']
-            The calibration method used for the session. See `utils.calib.CalibrationData` for details.
-        reconstruction_idx : Union[Literal['all'], List[int]]
-            Indices of the reconstruction cameras to use for the virtual-to-gt camera assignment.
-        image_size_hw : Optional[Tuple[int, int]]
-            If provided, the image size to resize the ground truth images to. If None, the original size is used.
-        rotate: Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'], optional
-            Rotation to apply to intrinsics to unrotate camera data.
-
-        Returns
-        -------
-        InterpolatedCameraOrbit
-            An instance of InterpolatedCameraOrbit.
-        """
-        from utils.calib import CalibrationData
-        if calibration_data_from_folder is None:
-            calibration_data = CalibrationData.from_session(calibration_session)
-        else:
-            calibration_data = CalibrationData.from_session_folder(calibration_data_from_folder)
-        if image_size_hw is not None:
-            calibration_data = (calibration_data
-                                .rotate(rotate)
-                                .resize(*image_size_hw))
-        else:
-            calibration_data = calibration_data.rotate(rotate)
-        return cls(
-            gt_intrinsics=calibration_data.intrinsics.cpu().numpy(),
-            gt_extrinsics_w2c=calibration_data.extrinsics_w2c.cpu().numpy(),
-            reconstruction_idx=[int(_) for _ in reconstruction_idx] if not isinstance(reconstruction_idx, str) else reconstruction_idx,
-            gt_image_size_hw=(int(calibration_data.image_size[0][0]), int(calibration_data.image_size[0][1])),
-            **trajectory_kwargs
-        )
-
-
 class AudienceViewAnchoredCameraOrbit_bak(CameraOrbit):
     def create_virtual_cameras(self,
                                gt_intrinsics: np.ndarray,
@@ -1452,6 +1462,8 @@ class AudienceViewAnchoredCameraOrbit(CameraOrbit):
                 "warning",
             )
 
+        trajectory_kwargs.setdefault("gt_cam_names", calibration_data.cam_names)
+
         return cls(
             gt_intrinsics=calibration_data.intrinsics.cpu().numpy(),
             gt_extrinsics_w2c=calibration_data.extrinsics_w2c.cpu().numpy(),
@@ -1468,6 +1480,164 @@ class AudienceViewAnchoredCameraOrbit(CameraOrbit):
 
             **trajectory_kwargs,
         )
+
+
+class CircularCameraOrbit(CameraOrbit):
+    """
+    Circular orbit in a plane parallel to the floor, at a fixed height above it, looking at the mean look-at point.
+    By default it spans 360 degrees and starts at the azimuth of the first assignment camera.
+    """
+    def create_virtual_cameras(
+            self,
+            gt_intrinsics: np.ndarray,
+            gt_extrinsics_c2w: np.ndarray,
+            assignment_idx: List[int],
+            mean_lookat: Optional[np.ndarray] = None,
+            mean_up: Optional[np.ndarray] = None,
+            height_above_floor_m: float = 1.0,
+            radius: Optional[float] = None,
+            radius_scale: float = 1.0,
+            radius_offset: float = 0.0,
+            lookat_dist_3d: Optional[float] = None,
+            arc_span_deg: float = 360.0,
+            start_angle_deg: Optional[float] = None,
+            clockwise: bool = False,
+            **trajectory_kwargs
+    ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[int, Iterable[int]], Dict[int, Iterable[int]]]:
+        """
+        Sample virtual cameras on a floor-parallel arc around the mean look-at point.
+
+        Parameters
+        ----------
+        gt_intrinsics : np.ndarray
+            Ground truth intrinsics of shape (N, 3, 3).
+        gt_extrinsics_c2w : np.ndarray
+            Ground truth extrinsics in c2w format of shape (N, 4, 4).
+        assignment_idx : List[int]
+            Indices of the ground truth cameras used for the virtual-to-gt assignment. The first one sets the start azimuth.
+        mean_lookat, mean_up : Optional[np.ndarray]
+            Look-at point and up vector. If either is None, both are estimated from the ground truth cameras.
+        height_above_floor_m : float
+            Height of the circle above the floor in meters.
+        radius : Optional[float]
+            In-plane radius. If None, the mean in-plane distance of the assignment cameras is used.
+        radius_scale, radius_offset : float
+            Applied to the radius as ``radius * radius_scale + radius_offset``.
+        lookat_dist_3d : Optional[float]
+            If given, overrides the radius so that every camera is at this 3D distance from the look-at point.
+        arc_span_deg : float
+            Angular span of the trajectory in degrees.
+        start_angle_deg : Optional[float]
+            Start angle relative to the first assignment camera. If None, 0 for a full circle and -197.5 otherwise.
+        clockwise : bool
+            If True, the trajectory goes clockwise around the floor normal.
+        **trajectory_kwargs
+            May contain ``floor_normal`` and ``floor_offset``. Without a floor normal, the floor is placed through the
+            camera centers, orthogonal to the mean up vector.
+
+        Returns
+        -------
+        Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, Dict[int, Iterable[int]], Dict[int, Iterable[int]]]
+            Virtual intrinsics, virtual w2c extrinsics, look-at point, up vector, and the closest-camera assignment
+            (returned twice, as both the closest and the middle assignment).
+        """
+        def _normalize(v):
+            v = torch.as_tensor(v, dtype=torch.float32)
+            return v / (torch.linalg.norm(v) + 1e-12)
+
+        Cw = torch.from_numpy(gt_extrinsics_c2w[:, :3, 3]).float()  # (N, 3)
+        Rw = torch.from_numpy(gt_extrinsics_c2w[:, :3, :3]).float()  # (N, 3, 3)
+        if mean_up is None or mean_lookat is None:
+            mean_lookat_point, mean_up_vector = VisUtils.compute_mean_look_at_and_up(Cw, Rw)
+        else:
+            mean_lookat_point = torch.as_tensor(mean_lookat, dtype=torch.float32)
+            mean_up_vector = torch.as_tensor(mean_up, dtype=torch.float32)
+
+        n_floor = trajectory_kwargs.get("floor_normal", None)
+        d_floor = trajectory_kwargs.get("floor_offset", None)
+        if n_floor is None:
+            n_floor_t = -_normalize(mean_up_vector)
+            d_floor_val = float(-torch.dot(n_floor_t, Cw.mean(0)))
+        else:
+            n_floor_t = _normalize(torch.as_tensor(n_floor, dtype=torch.float32))
+            d_floor_val = float(d_floor) if d_floor is not None else 0.0
+        if float(torch.dot(n_floor_t, Cw.mean(0)) + d_floor_val) < 0:
+            n_floor_t = -n_floor_t
+            d_floor_val = -d_floor_val
+
+        h_lookat = torch.dot(n_floor_t, mean_lookat_point) + d_floor_val
+        c_circle = mean_lookat_point + (float(height_above_floor_m) - h_lookat) * n_floor_t  # (3,)
+
+        r0 = Cw[int(assignment_idx[0])] - c_circle
+        u_raw = r0 - torch.dot(r0, n_floor_t) * n_floor_t
+        if torch.linalg.norm(u_raw).item() < 1e-4:
+            any_vec = torch.tensor([1.0, 0.0, 0.0], dtype=torch.float32)
+            if torch.abs(torch.dot(n_floor_t, any_vec)).item() > 0.9:
+                any_vec = torch.tensor([0.0, 1.0, 0.0], dtype=torch.float32)
+            u_raw = any_vec - torch.dot(any_vec, n_floor_t) * n_floor_t
+        u = _normalize(u_raw)
+        v = _normalize(torch.cross(n_floor_t, u))
+        if clockwise:
+            v = -v
+
+        delta_h = float(height_above_floor_m) - float(h_lookat)
+        if lookat_dist_3d is not None:
+            effective_radius = float(np.sqrt(max(0.01, float(lookat_dist_3d) ** 2 - delta_h ** 2)))
+        elif radius is None:
+            c_rel = Cw[assignment_idx] - c_circle.unsqueeze(0)  # (A, 3)
+            c_in_plane = c_rel - torch.sum(c_rel * n_floor_t.unsqueeze(0), dim=1, keepdim=True) * n_floor_t.unsqueeze(0)  # (A, 3)
+            rad_default = float(torch.mean(torch.linalg.norm(c_in_plane, dim=1)))
+            effective_radius = max(0.5, rad_default * float(radius_scale) + float(radius_offset))
+        else:
+            effective_radius = max(0.1, float(radius) * float(radius_scale) + float(radius_offset))
+
+        if start_angle_deg is None:
+            start_rad = 0.0 if arc_span_deg >= 360.0 else float(np.deg2rad(-197.5))
+        else:
+            start_rad = float(np.deg2rad(start_angle_deg))
+        end_rad = start_rad + float(np.deg2rad(arc_span_deg))
+        theta = torch.linspace(start_rad, end_rad, steps=self.num_points, device=Cw.device)  # (M,)
+        cos_t = torch.cos(theta).unsqueeze(1)  # (M, 1)
+        sin_t = torch.sin(theta).unsqueeze(1)  # (M, 1)
+        eye = c_circle.unsqueeze(0) + effective_radius * (cos_t * u.unsqueeze(0) + sin_t * v.unsqueeze(0))  # (M, 3)
+        up = (-n_floor_t).expand_as(eye)  # (M, 3)
+
+        R_w2c, T_w2c = look_at_view_transform(eye=eye, at=mean_lookat_point.expand_as(eye), up=up, device=eye.device)
+        K_mean = torch.from_numpy(gt_intrinsics).float().mean(0, keepdim=True).expand(eye.shape[0], -1, -1)  # (M, 3, 3)
+        extr = torch.eye(4, dtype=torch.float32)[None].repeat(eye.shape[0], 1, 1)  # (M, 4, 4)
+        extr[:, :3, :3] = R_w2c.transpose(-1, -2)
+        extr[:, :3, 3] = T_w2c
+
+        C_assign = Cw[torch.tensor(assignment_idx, dtype=torch.long)]  # (A, 3)
+        nearest = torch.argmin(torch.cdist(eye, C_assign), dim=1)  # (M,)
+        assignment_closest: Dict[int, Iterable[int]] = {}
+        for j, gt_idx in enumerate(assignment_idx):
+            frame_ids = torch.nonzero(nearest == j, as_tuple=False).squeeze(-1).cpu().tolist()
+            if frame_ids:
+                assignment_closest[int(gt_idx)] = frame_ids
+
+        return (
+            K_mean.cpu().numpy(),
+            extr.cpu().numpy(),
+            mean_lookat_point.cpu().numpy(),
+            up[0].cpu().numpy(),
+            assignment_closest,
+            assignment_closest
+        )
+
+
+class Arc220FloorParallelCameraOrbit(CircularCameraOrbit):
+    """
+    220-degree floor-parallel arc, 1 m above the floor and 5 m away from the mean look-at point.
+    The arc starts at -197.5 degrees from the first assignment camera.
+    """
+    @classmethod
+    def from_session(cls, calibration_session: Union[Path, str], **kwargs) -> 'Arc220FloorParallelCameraOrbit':
+        kwargs.setdefault('arc_span_deg', 220.0)
+        kwargs.setdefault('start_angle_deg', -197.5)
+        kwargs.setdefault('lookat_dist_3d', 5.0)
+        kwargs.setdefault('height_above_floor_m', 1.0)
+        return super().from_session(calibration_session, **kwargs)
 
 
 if __name__ == "__main__":

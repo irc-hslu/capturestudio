@@ -40,9 +40,9 @@ torch::Tensor bilateral_filter_temporal(
     depth = depth.contiguous();
     prev_depth = prev_depth.contiguous();
     rgb = rgb.contiguous();
-    prev_rgb = rgb.contiguous();
+    prev_rgb = prev_rgb.contiguous();
     mask = mask.contiguous();
-    prev_mask = mask.contiguous();
+    prev_mask = prev_mask.contiguous();
     optical_flow = optical_flow.contiguous();
     depth_filter_kernel = depth_filter_kernel.contiguous();
 

@@ -35,7 +35,7 @@ class FrameCreator(metaclass=abc.ABCMeta):
         - 'feat_recon|feat_recon': main camera shows projected reconstruction's primitives on the virtual camera, satellite cameras show projections' primitives on the ground truth cameras. For GS, this corresponds to visualizing the Gaussians as 3D balls, for PCD it corresponds to visualizing the point cloud as spheres.
     """
 
-    def __init__(self, mode: str = 'rgb_recon|rgb_gt', evaluator: Optional = None):
+    def __init__(self, mode: str = 'rgb_recon|rgb_gt', evaluator: Optional = None, bgr2rgb: bool = False):
         """
         Initialize the FrameCreator with a specific mode.
 
@@ -43,15 +43,20 @@ class FrameCreator(metaclass=abc.ABCMeta):
         ----------
         mode : str, optional
             The mode of the frame creation. Defaults to 'rgb_recon|rgb_gt'.
+        evaluator : Optional[MetricsAggregator], optional
+            If given, collects metrics between projected reconstructions and ground truth RGB frames.
+        bgr2rgb : bool, optional
+            If True, swap the red and blue channels of RGB frames. Defaults to False.
         """
         from reconstruction.eval.metrics import MetricsAggregator
         self.evaluator: Optional[MetricsAggregator] = evaluator
         self.mode = mode
+        self.bgr2rgb = bgr2rgb
         self.main_mode, self.satellite_mode = mode.split('|', 1)
         self.main_mode_modality, self.main_mode_src = self.main_mode.split('_', 1)
         self.satellite_mode_modality, self.satellite_mode_src = self.satellite_mode.split('_', 1)
-        if self.satellite_mode_src == 'recon':
-            assert self.main_mode_src == 'recon', "Satellite mode can only be '*_recon' if the main mode is also '*_recon'."
+        if self.satellite_mode_src in ['recon', 'blendpcr']:
+            assert self.main_mode_src in ['recon', 'blendpcr'], "Satellite mode can only be '*_recon' or '*_blendpcr' if the main mode is also '*_recon' or '*_blendpcr'."
 
     @abc.abstractmethod
     def create_frame(self, main_image: np.ndarray, satellite_images: List[np.ndarray], satellite_text: List[Union[str, None]], highlight_idx: Optional[List[int]] = None, is_stereo: bool = False) -> np.ndarray:
@@ -177,6 +182,36 @@ class FrameCreator(metaclass=abc.ABCMeta):
         if self.main_mode_src == 'gt':
             assert len(assignment) == 1, "For rgb_gt mode, only one ground truth camera can be assigned to the main camera."
             main_image = gt_images[assignment[0]]
+        elif self.main_mode_src == 'blendpcr':
+            import torch
+            from reconstruction.merging.blendpcr import render_blendpcr_views
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            target_hw = virtual_image_size_hw if virtual_image_size_hw is not None else gt_images[0].image_size_hw
+            rgbs = [torch.from_numpy(im.rgb).float().to(device) / 255.0 for im in gt_images]
+            depths = [torch.from_numpy(im.depth).float().to(device) if im.depth is not None else torch.zeros(im.image_size_hw, device=device) for im in gt_images]
+            Ks = [torch.from_numpy(im.intrinsic).float().to(device) for im in gt_images]
+            w2cs = [torch.from_numpy(im.extrinsic_w2c).float().to(device) for im in gt_images]
+            virt_K = torch.from_numpy(virtual_intrinsic).float().to(device)
+            virt_c2w = torch.from_numpy(virtual_extrinsic).float().to(device) if is_c2w else torch.linalg.inv(torch.from_numpy(virtual_extrinsic).float().to(device))
+
+            blended_rgb, blended_depth = render_blendpcr_views(
+                rgbs=rgbs,
+                depths=depths,
+                Ks=Ks,
+                w2cs=w2cs,
+                virt_K=virt_K,
+                virt_c2w=virt_c2w,
+                virt_size_hw=target_hw,
+                bgr2rgb=self.bgr2rgb,
+                clean_pcd=True
+            )
+            main_image = RGBDImage(
+                rgb=blended_rgb,
+                mask=(blended_depth > 0.0),
+                depth=blended_depth,
+                intrinsic=virtual_intrinsic,
+                extrinsic_w2c=(np.linalg.inv(virtual_extrinsic) if is_c2w else virtual_extrinsic)
+            )
         elif self.main_mode_src == 'recon':
             # create virtual image by stitching the ground truth PCDs and projecting them to the virtual camera
             gt_partials = []
@@ -187,8 +222,10 @@ class FrameCreator(metaclass=abc.ABCMeta):
             main_pcd = gt_partials[0].__class__.from_partials(*gt_partials)
             main_image = main_pcd.project(virtual_intrinsic, virtual_extrinsic, virtual_image_size_hw if virtual_image_size_hw is not None else gt_images[0].image_size_hw, is_c2w=is_c2w, point_size=2.0, use_cache=True, **floor_wall_kwargs)
         else:
-            raise ValueError(f"Unsupported main mode source: {self.main_mode_src}. Supported sources are '*_gt' and '*_recon'.")
+            raise ValueError(f"Unsupported main mode source: {self.main_mode_src}. Supported sources are '*_gt', '*_blendpcr' and '*_recon'.")
         main_frame = self._visualize_modality(main_image, self.main_mode_modality)
+        if self.bgr2rgb and self.main_mode_src != 'blendpcr' and self.main_mode_modality == 'rgb':
+            main_frame = cv2.cvtColor(main_frame, cv2.COLOR_BGR2RGB)
 
         # create satellite camera frames
         satellite_frames = []
@@ -205,6 +242,8 @@ class FrameCreator(metaclass=abc.ABCMeta):
             else:
                 raise ValueError(f"Unsupported satellite mode source: {self.satellite_mode_src}. Supported sources are '*_gt' and '*_recon'.")
             satellite_frame = self._visualize_modality(satellite_image, self.satellite_mode_modality)
+            if self.bgr2rgb and self.satellite_mode_modality == 'rgb':
+                satellite_frame = cv2.cvtColor(satellite_frame, cv2.COLOR_BGR2RGB)
             satellite_frames.append(satellite_frame)
             # metrics
             if self.main_mode_modality == self.satellite_mode_modality == 'rgb' and assignment is not None and self.evaluator is not None and (i in assignment or (is_stereo and (i - 1) in assignment)):
@@ -237,6 +276,8 @@ class FrameCreator(metaclass=abc.ABCMeta):
         """
         if num_cameras == 0:
             return N0FrameCreator(**kwargs)  # if (rotate is None or rotate == '180') else N0FrameCreator90(**kwargs)
+        elif num_cameras == 3:
+            return N3FrameCreator(**kwargs)
         elif num_cameras == 4:
             return N4FrameCreator(**kwargs)  # if (rotate is None or rotate == '180') else N4FrameCreator90(**kwargs)
         elif num_cameras == 5:
@@ -309,11 +350,13 @@ class N4FrameCreator(FrameCreator):
 
     where MAIN is the camera of focus and 1-4 are the satellite cameras or the projections on other cameras.
     """
+    num_satellites: int = 4
 
     def __init__(self, main_size_hw: Tuple[int, int] = (1024, 1024), *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.main_size_hw = main_size_hw
-        self.satellite_size_hw = int(main_size_hw[0] * (main_size_hw[1] // 4) / main_size_hw[1]), main_size_hw[1] // 4
+        n = self.num_satellites
+        self.satellite_size_hw = int(main_size_hw[0] * (main_size_hw[1] // n) / main_size_hw[1]), main_size_hw[1] // n
         self.grid_size_hw = (main_size_hw[0] + self.satellite_size_hw[0], main_size_hw[1])
 
     def create_frame(self, main_image: np.ndarray, satellite_images: List[np.ndarray], satellite_texts: List[Union[str, None]], highlight_idx: Optional[List[int]] = None, is_stereo: bool = False) -> np.ndarray:
@@ -338,7 +381,7 @@ class N4FrameCreator(FrameCreator):
         np.ndarray
             The created frame grid as a numpy array.
         """
-        assert len(satellite_images) == 4, "For N4FrameCreator, exactly 4 satellite images are required."
+        assert len(satellite_images) == self.num_satellites, f"For {self.__class__.__name__}, exactly {self.num_satellites} satellite images are required."
         # resize main image to focus size
         main_image = cv2.resize(main_image, (self.main_size_hw[1], self.main_size_hw[0]), interpolation=cv2.INTER_LINEAR)
         satellite_images = [cv2.resize(img, (self.satellite_size_hw[1], self.satellite_size_hw[0]), interpolation=cv2.INTER_LINEAR) for img in satellite_images]
@@ -359,6 +402,20 @@ class N4FrameCreator(FrameCreator):
                     col = i * self.satellite_size_hw[1]
                     cv2.rectangle(grid, (col, row), (col + self.satellite_size_hw[1] - 1, row + self.satellite_size_hw[0] - 1), (144, 238, 144), 1)
         return grid
+
+
+class N3FrameCreator(N4FrameCreator):
+    """
+    Same layout as N4FrameCreator with 3 satellite cameras below the main camera:
+     _______________
+    |               |
+    |     MAIN      |
+    |               |
+    |_______________|
+    |  1  |  2  | 3 |
+    |_______________|
+    """
+    num_satellites: int = 3
 
 
 class N5FrameCreator(FrameCreator):

@@ -12,6 +12,7 @@ sys.path.append(str(src_root))
 sys.path.append(str(src_root.parent / 'resources' / 'submodules'))
 
 os.environ['DECORD_EOF_RETRY_MAX'] = '20480'
+os.environ['PYTORCH_CUDA_ALLOC_CONF'] = 'expandable_segments:True'
 
 
 @app.task(name="preprocessing.color.generate_video", base=AutoRetryTask)
@@ -296,7 +297,7 @@ def compute_segmentation_mask(cam_color_dir: str, out_dir: str, start_offset: in
         cam_color_dir=cam_color_dir,
         rotate=rotate,
         unrotate_output=True,
-        segment_chunk_size=1000,
+        segment_chunk_size=128,
         start_offset=start_offset,
         total_frames=total_frames,
     )
