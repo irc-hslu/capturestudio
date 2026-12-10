@@ -16,6 +16,7 @@ recon-viewer/public/reconstructions/*
 Capture Sessions.xls
 config/orbbec/*.json
 .agents/
+.serena/
 __pycache__/
 Log/
 checkpoints.zip

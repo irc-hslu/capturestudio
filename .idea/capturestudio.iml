@@ -10,8 +10,21 @@
       <excludeFolder url="file://$MODULE_DIR$/annotator" />
       <excludeFolder url="file://$MODULE_DIR$/annotator/python_backend/.venv" />
       <excludeFolder url="file://$MODULE_DIR$/recon-viewer" />
+      <excludeFolder url="file://$MODULE_DIR$/Captures_Brasov_September_2026" />
+      <excludeFolder url="file://$MODULE_DIR$/Orbbec_Fempto_Bolt" />
+      <excludeFolder url="file://$MODULE_DIR$/.agents" />
+      <excludeFolder url="file://$MODULE_DIR$/.claude" />
+      <excludeFolder url="file://$MODULE_DIR$/.gemini" />
+      <excludeFolder url="file://$MODULE_DIR$/.serena" />
+      <excludeFolder url="file://$MODULE_DIR$/0d5fd643-664c-4f88-9208-01313542e038" />
+      <excludeFolder url="file://$MODULE_DIR$/blendpcr_from_orbbecstreamer" />
+      <excludeFolder url="file://$MODULE_DIR$/graphify-out" />
+      <excludeFolder url="file://$MODULE_DIR$/reports" />
+      <excludeFolder url="file://$MODULE_DIR$/scripts" />
+      <excludeFolder url="file://$MODULE_DIR$/skills" />
+      <excludeFolder url="file://$MODULE_DIR$/src/graphify-out" />
     </content>
-    <orderEntry type="jdk" jdkName="uv (capturestudio)" jdkType="Python SDK" />
     <orderEntry type="sourceFolder" forTests="false" />
+    <orderEntry type="jdk" jdkName="uv (capturestudio)" jdkType="Python SDK" />
   </component>
 </module>

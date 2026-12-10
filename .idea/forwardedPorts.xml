@@ -2,6 +2,12 @@
 <project version="4">
   <component name="PortForwardingSettings">
     <ports>
+      <entry key="3001">
+        <ForwardedPortInfo>
+          <option name="hostPort" value="3001" />
+          <option name="readOnly" value="false" />
+        </ForwardedPortInfo>
+      </entry>
       <entry key="5555">
         <ForwardedPortInfo>
           <option name="hostPort" value="5555" />
