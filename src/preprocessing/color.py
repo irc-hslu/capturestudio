@@ -1,4 +1,6 @@
+import gc
 import json
+import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal, Optional, List, Dict, Union, Tuple
@@ -326,7 +328,6 @@ class SAM3ChunkedSegmentor(object):
             self._merge(out, self._run_one_object(inference, state, start, end, p, direction))
 
         del state
-        import gc
         gc.collect()
         torch.cuda.empty_cache()
 
@@ -1192,19 +1193,6 @@ class ColorProcessor(object):
         else:
             of_bwd_file_paths = []
 
-        all_files_exist = True
-        if 'fwd' in which:
-            all_files_exist = all_files_exist and all(p.exists() and PathUtils.verify_file(p) for p in of_fwd_file_paths)
-        if 'bwd' in which:
-            all_files_exist = all_files_exist and all(p.exists() and PathUtils.verify_file(p) for p in of_bwd_file_paths)
-
-        if all_files_exist:
-            log(f'\tOptical flows already exist for "{self.color_dir.parent.name}/{self.color_dir.name}". Skipping OF estimation.', 'debug')
-            return True
-
-        of_estimator, of_estimator_padder = get_of_estimator()
-        input_padder = None
-
         if 'fwd' in which and 'bwd' in which:
             paths_iterator = list(zip(of_fwd_file_paths, of_bwd_file_paths))
         elif 'fwd' in which:
@@ -1216,22 +1204,33 @@ class ColorProcessor(object):
             out_paths = [out_path] if isinstance(out_path, Path) else out_path
             return all(p.exists() and PathUtils.verify_file(p) for p in out_paths)
 
-        def to_tensor(img_raw: Optional[np.ndarray], path: Path) -> torch.Tensor:
+        todo = [(idx, out_path) for idx, out_path in enumerate(paths_iterator) if not is_done(out_path)]
+        if not todo:
+            log(f'\tOptical flows already exist for "{self.color_dir.parent.name}/{self.color_dir.name}". Skipping OF estimation.', 'debug')
+            return True
+
+        of_estimator, of_estimator_padder = get_of_estimator()
+        input_padder = None
+        repair_lock = threading.RLock()
+
+        def read_frame(frame_idx: int) -> torch.Tensor:
+            path = self._color_files[frame_idx]
+            img_raw = cv2.imread(str(path))
+            if img_raw is None and frame_idx >= 2:
+                with repair_lock:
+                    img_raw = cv2.imread(str(path))
+                    if img_raw is None:
+                        log(f'Failed to read image: {path.parent.name}/{path.name}. Replacing it with the previous frame.', 'warning')
+                        read_frame(frame_idx - 1)
+                        PathUtils.write_file(path, self._color_files[frame_idx - 1].read_bytes(), fsync=False)
+                        img_raw = cv2.imread(str(path))
             if img_raw is None:
                 raise FileNotFoundError(f"Could not read frame: {path}")
             img = torch.from_numpy(cv2.cvtColor(img_raw, cv2.COLOR_BGR2RGB)).permute(2, 0, 1).float()  # (3, H, W)
             return rotate_tensor_img(img, self._rotate) if self._rotate else img
 
         def load_triplet(idx: int) -> torch.Tensor:
-            prev_path = self._color_files[max(0, idx)]
-            ref_path = self._color_files[idx + 1]
-            next_path = self._color_files[min(self.total_frames - 1, idx + 2)]
-            next_img_raw = cv2.imread(str(next_path))
-            if next_img_raw is None:
-                log(f'Failed to read next image: {next_path.parent.name}/{next_path.name}. Replacing it with reference image.', 'warning')
-                PathUtils.write_file(next_path, ref_path.read_bytes(), fsync=False)
-                next_img_raw = cv2.imread(str(next_path))
-            return torch.stack([to_tensor(cv2.imread(str(prev_path)), prev_path), to_tensor(cv2.imread(str(ref_path)), ref_path), to_tensor(next_img_raw, next_path)], dim=0)  # (3, 3, H, W)
+            return torch.stack([read_frame(max(0, idx)), read_frame(idx + 1), read_frame(min(self.total_frames - 1, idx + 2))], dim=0)  # (3, 3, H, W)
 
         def finish(flow_pred: torch.Tensor, original_size: Tuple[int, int], out_path: Union[Path, Tuple[Path, Path]]) -> None:
             H_orig, W_orig = original_size
@@ -1246,7 +1245,6 @@ class ColorProcessor(object):
                 flow_bwd = FlowUtils.rotate_flow(flow_pred[1, :, :], self._rotate, inverse=True)
                 PathUtils.write_file(out_path[1] if isinstance(out_path, tuple) else out_path, flow_bwd, png_type='flow', fsync=False)
 
-        todo = [(idx, out_path) for idx, out_path in enumerate(paths_iterator) if not is_done(out_path)]
         triplets = prefetch(load_triplet, [idx for idx, _ in todo])
         with BackgroundWriter(num_workers=6, max_pending=12) as writer:
             for (idx, out_path), imgs in tqdm(
@@ -1273,7 +1271,6 @@ class ColorProcessor(object):
                 del input_imgs, flow_pred
 
         torch.cuda.empty_cache()
-        import gc
         gc.collect()
         return True
 

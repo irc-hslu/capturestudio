@@ -135,7 +135,7 @@ class SharedRingBuffer:
 
     def write_frame_parts(self, parts: Iterable[bytes | bytearray | memoryview], color_timestamp: int = 0, depth_timestamp: int = 0) -> bool:
         if (self.write_idx.value - self.read_idx.value) >= self.num_slots:
-            logging.warning("Buffer overflow - dropping frame")
+            log(f"[{self.__class__.__name__}::write_frame_parts] Buffer overflow - dropping frame", 'warning')
             return False
 
         views = []
@@ -146,11 +146,10 @@ class SharedRingBuffer:
             data_len += view.nbytes
 
         if data_len > self.slot_size:
-            logging.error("Frame exceeds shared-memory slot size - dropping frame")
+            log(f"[{self.__class__.__name__}::write_frame_parts] Frame exceeds shared-memory slot size - dropping frame", 'error')
             return False
 
-        slot = self.write_idx.value % self.num_slots
-        offset = slot * (self.slot_size + self.meta_size_bytes)
+        offset = self._slot_offset(self.write_idx.value)
 
         # Write timestamp for syncing
         if self.idx2ts_list is not None:
@@ -171,34 +170,42 @@ class SharedRingBuffer:
             self.timestamps_available.set()
         return True
 
-    def read_frame(self):
-        if self.read_idx.value >= self.write_idx.value:
-            return None, None, None
+    def _slot_offset(self, idx: int) -> int:
+        return (idx % self.num_slots) * (self.slot_size + self.meta_size_bytes)
 
-        slot = self.read_idx.value % self.num_slots
-        offset = slot * (self.slot_size + self.meta_size_bytes)
+    def _read_slot(self, idx: int) -> Tuple[bytes, int, int]:
+        """
+        Copy the frame at a write index out of shared memory, without moving the read index.
 
-        metadata = self.shm.buf[offset:offset + self.meta_size_bytes]
-        color_timestamp, depth_timestamp, data_len = struct.unpack(self.meta_format, metadata)
+        Parameters
+        ----------
+        idx : int
+            Write index of the frame.
+
+        Returns
+        -------
+        Tuple[bytes, int, int]
+            The frame data, its color timestamp and its depth timestamp.
+        """
+        offset = self._slot_offset(idx)
+        color_timestamp, depth_timestamp, data_len = struct.unpack(self.meta_format, self.shm.buf[offset:offset + self.meta_size_bytes])
         if data_len > self.slot_size:
             raise RuntimeError(f"Corrupt frame length {data_len} in shared-memory buffer {self.name!r}")
         data = bytes(self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + data_len])
-        self.read_idx.value += 1
         return data, color_timestamp, depth_timestamp
+
+    def read_frame(self):
+        if self.read_idx.value >= self.write_idx.value:
+            return None, None, None
+        frame = self._read_slot(self.read_idx.value)
+        self.read_idx.value += 1
+        return frame
 
     def read_frame_at_index(self, idx: int):
         write_idx = self.write_idx.value
         if idx < max(0, write_idx - self.num_slots) or idx >= write_idx:
             return None, None, None
-
-        slot = idx % self.num_slots
-        offset = slot * (self.slot_size + self.meta_size_bytes)
-        metadata = self.shm.buf[offset:offset + self.meta_size_bytes]
-        color_timestamp, depth_timestamp, data_len = struct.unpack(self.meta_format, metadata)
-        if data_len > self.slot_size:
-            raise RuntimeError(f"Corrupt frame length {data_len} in shared-memory buffer {self.name!r}")
-        data = bytes(self.shm.buf[offset + self.meta_size_bytes:offset + self.meta_size_bytes + data_len])
-        return data, color_timestamp, depth_timestamp
+        return self._read_slot(idx)
 
     def close(self):
         self.shm.close()
@@ -221,10 +228,7 @@ class SharedRingBufferNas(SharedRingBuffer):
             log(f"[{self.__class__.__name__}::write_frame] Buffer overflow - dropping frame", 'error')
             return False
 
-        slot = self.write_idx.value % self.num_slots
-        offset = slot * (self.slot_size + self.meta_size_bytes)
-
-        # Metadata: timestamp (unsigned int) and data length (unsigned int)
+        offset = self._slot_offset(self.write_idx.value)
         data = self.delimiter.join([str(p) for p in paths]).encode('utf-8')
         if len(data) > self.slot_size:
             log(f"[{self.__class__.__name__}::write_frame] NAS paths exceed shared-memory slot size", 'error')
@@ -240,9 +244,7 @@ class SharedRingBufferNas(SharedRingBuffer):
         if self.read_idx.value >= self.write_idx.value:
             return None
 
-        slot = self.read_idx.value % self.num_slots
-        offset = slot * (self.slot_size + self.meta_size_bytes)
-
+        offset = self._slot_offset(self.read_idx.value)
         metadata = self.shm.buf[offset:offset + self.meta_size_bytes]
         data_len, = struct.unpack(self.meta_format, metadata)
         if data_len > self.slot_size:
@@ -556,6 +558,28 @@ def put_label(image: np.ndarray, text: str, origin: Tuple[int, int], color: Tupl
     cv2.putText(image, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, scale, color, 2, cv2.LINE_AA)
 
 
+def tile_origin(slot: int, grid_cols: int, tile_size: tuple) -> Tuple[int, int]:
+    """
+    Top-left pixel of a tile in the preview grid.
+
+    Parameters
+    ----------
+    slot : int
+        Grid slot of the tile, counted row by row.
+    grid_cols : int
+        Number of tile columns.
+    tile_size : tuple
+        Width and height of one tile.
+
+    Returns
+    -------
+    Tuple[int, int]
+        x and y of the tile's top-left corner.
+    """
+    row, col = divmod(int(slot), grid_cols)
+    return col * tile_size[0], row * tile_size[1]
+
+
 class LiveBoardDetector:
     """
     Live ChArUco feedback for calibration captures. The board is detected in one camera at a time on a single
@@ -670,8 +694,7 @@ class LiveBoardDetector:
         tile_w, tile_h = tile_size
         now = time.monotonic()
         for cam_idx, corners in enumerate(self.corners):
-            row, col = divmod(int(slots[cam_idx]), grid_cols)
-            x, y = col * tile_w, row * tile_h
+            x, y = tile_origin(slots[cam_idx], grid_cols, tile_size)
             visible = corners is not None and now - self.detected_at[cam_idx] < 1.0
             if visible:
                 for u, v in corners:
@@ -813,8 +836,7 @@ class MonitorProcess(Process):
         image = grid_image.copy() if synced else (grid_image // 3)
         slots = np.argsort(np.argsort(physical_indices))
         for cam_idx, rate in enumerate(rates):
-            row, col = divmod(int(slots[cam_idx]), grid_cols)
-            x, y = col * tile_w, row * tile_h
+            x, y = tile_origin(slots[cam_idx], grid_cols, tile_size)
             silent = rate < 1.0
             color = (0, 0, 255) if silent else (0, 255, 0)
             label = f'{physical_indices[cam_idx]}: no frames' if silent else f'{physical_indices[cam_idx]}: {rate:.0f} fps'
@@ -966,8 +988,8 @@ class MonitorProcess(Process):
                 tiles = pool.map(lambda m: self._render_tile(m[0], m[2], (tile_w, tile_h), decode_flag), members)
                 for (cam_idx, _, _), tile in zip(members, tiles):
                     if tile is not None:
-                        row, col = divmod(int(slots[cam_idx]), grid_cols)
-                        grid_image[row * tile_h:(row + 1) * tile_h, col * tile_w:(col + 1) * tile_w] = tile
+                        x, y = tile_origin(slots[cam_idx], grid_cols, (tile_w, tile_h))
+                        grid_image[y:y + tile_h, x:x + tile_w] = tile
 
                 preview = self._draw_status(grid_image, rates, self.physical_indices, grid_cols, (tile_w, tile_h), synced=True)
                 if board_detector is not None:
@@ -1367,10 +1389,9 @@ class StorageConsumer(Process):
         first_ts, last_ts = min(first_color_ts, first_depth_ts), max(last_color_ts, last_depth_ts)
         filename = f'{first_ts:08d}-{last_ts:08d}.h5'
         path = self.fs.get_root() / self.cam_name / filename
-        tmp_path = path.with_name(f'.{filename}.tmp')
         depth_group_created = False
         depth_group = None
-        with h5py.File(tmp_path, 'w') as hf:
+        with PathUtils.atomic_path(path) as tmp_path, h5py.File(tmp_path, 'w') as hf:
             color_group = hf.create_group('color')
             for data, color_timestamp, depth_timestamp in self.batch:
                 # Unpack data
@@ -1390,7 +1411,6 @@ class StorageConsumer(Process):
                     depth_dataset.attrs['scale'] = depth_scale
                     depth_dataset.attrs['width'] = depth_width
                     depth_dataset.attrs['height'] = depth_height
-        os.replace(tmp_path, path)
 
         # inform NAS uploader
         if self.nas_buffer is not None:
@@ -1461,13 +1481,10 @@ class LiveStager(Process):
     def _capture_is_busy(self) -> bool:
         return any(b.write_idx.value - b.read_idx.value > self.max_buffer_fill * b.num_slots for b in self.buffers)
 
-    def _cam_cache_path(self, cam_name: str) -> Path:
-        return self.cache_root / 'orbbec' / f'cam{int(cam_name.split(" ", 1)[0]):02d}'
-
     def run(self):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         os.nice(19)
-        from tasks.download import download_from_nas, stage_h5_batch
+        from tasks.download import cam_cache_path, download_from_nas, stage_h5_batch
         staged = {cam_name: set() for cam_name in self.cam_names}
         last_good_jpeg = dict.fromkeys(self.cam_names)
         try:
@@ -1480,7 +1497,7 @@ class LiveStager(Process):
                             continue
                         while not self.termination_event.is_set() and self._capture_is_busy():
                             self.termination_event.wait(self.poll_interval)
-                        last_good_jpeg[cam_name] = stage_h5_batch(h5_path, self._cam_cache_path(cam_name), last_good_jpeg=last_good_jpeg[cam_name])
+                        last_good_jpeg[cam_name] = stage_h5_batch(h5_path, cam_cache_path(self.cache_root, cam_name), last_good_jpeg=last_good_jpeg[cam_name])
                         staged[cam_name].add(h5_path.name)
                         num_staged += 1
                 if finishing:

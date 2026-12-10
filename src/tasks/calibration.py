@@ -16,6 +16,7 @@ from utils.misc import PathUtils, log
 
 MAX_BOARD_RMSE = 0.040
 DEFAULT_CALIBRATION_PATTERN = 'charuco_6x4_a2'
+BOARD_SIZE_HINT = 'Measure one square on the printed board in cm and pass it, e.g. capture.submit --board-square-size-cm 9.5'
 
 
 def charuco_board_from_config(board_config: dict) -> cv2.aruco.CharucoBoard:
@@ -60,8 +61,7 @@ def load_charuco_profile(calibration_pattern: str, square_size_cm: float) -> dic
         The pattern's ``charuco_info.json`` with ``square_size_override_cm`` set to the measured size.
     """
     if square_size_cm is None or float(square_size_cm) <= 0:
-        raise ValueError(f"The printed board's square size is required (got {square_size_cm}). Measure one square on the "
-                         f"print in cm and pass it, e.g. capture.submit --board-square-size-cm 9.5")
+        raise ValueError(f"The printed board's square size is required (got {square_size_cm}). {BOARD_SIZE_HINT}")
     with open(PathUtils.resources_path() / 'calibration_patterns' / calibration_pattern / 'charuco_info.json', 'r') as fp:
         charuco_profile = json.load(fp)
     charuco_profile['square_size_override_cm'] = float(square_size_cm)
@@ -93,8 +93,7 @@ def load_session_board(session_metadata_path: Union[str, Path], square_size_cm: 
     if square_size_cm is None:
         square_size_cm = session_metadata.get('board_square_size_cm')
     if square_size_cm is None:
-        raise ValueError(f"No board square size recorded in {session_metadata_path}. Measure one square on the printed "
-                         f"board in cm and pass it, e.g. capture.submit --board-square-size-cm 9.5")
+        raise ValueError(f"No board square size recorded in {session_metadata_path}. {BOARD_SIZE_HINT}")
     return calibration_pattern, float(square_size_cm)
 
 
@@ -234,7 +233,7 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
     """Detect full ChArUco boards in color images and store 2D corners.
 
     For each color image in `color_dir`, this task creates a JSON file with
-    the same stem in `our_dir`. If detection is successful (all board corners
+    the same stem in `out_dir`. If detection is successful (all board corners
     detected and detection limit not exceeded), the JSON contains:
     - ids: list of corner ids
     - corners_2d: list of [u, v] pixel coordinates
@@ -255,7 +254,12 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
         all successful detections are stored.
     board_square_size_cm : float, optional
         Measured square size of the printed board in centimeters, if not recorded at capture time or to correct it.
+    force : bool, optional
+        Detect again in frames that already have a detection file.
     """
+    def write_detection(json_path: Path, detection: dict) -> None:
+        PathUtils.write_file(json_path, json.dumps(detection).encode(), fsync=False)
+
     color_dir_path = Path(color_dir)
     out_dir_path = Path(out_dir)
     out_dir_path.mkdir(parents=True, exist_ok=True)
@@ -274,21 +278,18 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
             continue
 
         if det_count >= total_detections > 0:
-            with open(json_path, "w") as f:
-                json.dump({}, f)
+            write_detection(json_path, {})
             continue
 
         img = cv2.imread(str(color_path), cv2.IMREAD_COLOR)
         if img is None:
-            with open(json_path, "w") as f:
-                json.dump({}, f)
+            write_detection(json_path, {})
             continue
 
-        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)  # (H, W)
         charuco_corners, charuco_ids, _, _ = detector.detectBoard(gray)
         if charuco_ids is None or charuco_corners is None or charuco_ids.shape[0] != board_num_corners:
-            with open(json_path, "w") as f:
-                json.dump({}, f)
+            write_detection(json_path, {})
             continue
 
         ids_flat = charuco_ids.flatten().astype(int)
@@ -298,15 +299,14 @@ def detect_corners_2d(color_dir: str, out_dir: str, session_metadata_path: str, 
         ids_sorted = ids_flat[order]
         corners_sorted = corners_2d[order]
 
-        with open(json_path, "w") as f:
-            json.dump({
-                "ids": ids_sorted.tolist(),
-                "corners_2d": corners_sorted.tolist(),
-                "board": board_config,
-            }, f)
+        write_detection(json_path, {
+            "ids": ids_sorted.tolist(),
+            "corners_2d": corners_sorted.tolist(),
+            "board": board_config,
+        })
         det_count += 1
 
-    log(f'[calibration::detect_corners_3d] In {color_dir_path.parent.name}/{color_dir_path.name} OpenCV detected: {det_count} boards, ')
+    log(f'[calibration::detect_corners_2d] In {color_dir_path.parent.name}/{color_dir_path.name} OpenCV detected: {det_count} boards')
     return True
 
 

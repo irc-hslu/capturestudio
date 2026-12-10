@@ -103,7 +103,6 @@ NOISY_LOGGERS = [
     # Common chatty libs (choose what you use)
     "urllib3", "botocore", "boto3", "s3transfer",
     "PIL", "matplotlib", "numba", "asyncio", "kombu", "amqp",
-    # Neptune
 ]
 
 

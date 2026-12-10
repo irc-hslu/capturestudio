@@ -21,14 +21,11 @@ def sendfile_copy(src: Path, dst: Path):
     dst : Path
         Destination file. It only appears once the copy is complete.
     """
-    dst = Path(dst)
-    tmp = PathUtils.tmp_path(dst)
-    with open(src, 'rb') as fsrc, open(tmp, 'wb') as fdst:
+    with PathUtils.atomic_path(Path(dst)) as tmp, open(src, 'rb') as fsrc, open(tmp, 'wb') as fdst:
         offset = 0
         size = Path(src).stat().st_size
         while offset < size:
             offset += os.sendfile(fdst.fileno(), fsrc.fileno(), offset, size - offset)
-    os.replace(tmp, dst)
 
 
 def _session_dir(root: Union[str, Path], orbbec_id: str) -> Path:
@@ -51,6 +48,25 @@ def _session_dir(root: Union[str, Path], orbbec_id: str) -> Path:
     return root / orbbec_id if (root / orbbec_id).is_dir() else root / 'Orbbec_Fempto_Bolt' / orbbec_id
 
 
+def cam_cache_path(capturestudio_cache_root: Union[str, Path], cam_name: str) -> Path:
+    """
+    Folder of a camera in the CaptureStudio cache.
+
+    Parameters
+    ----------
+    capturestudio_cache_root : Union[str, Path]
+        Session root in the CaptureStudio cache, e.g. /mnt/fdata/CAPTURESTUDIO_CACHE/Thanos_2_Perf_1.
+    cam_name : str
+        Full camera name, e.g. "001 (CL8K14100HK)".
+
+    Returns
+    -------
+    Path
+        e.g. /mnt/fdata/CAPTURESTUDIO_CACHE/Thanos_2_Perf_1/orbbec/cam01.
+    """
+    return Path(capturestudio_cache_root) / 'orbbec' / PathUtils.cache_cam_name(cam_name)
+
+
 def staged_marker(capturestudio_cache_root: Union[str, Path], cam_name: str) -> Path:
     """
     Marker file written once a camera has been fully staged in the CaptureStudio cache.
@@ -66,12 +82,12 @@ def staged_marker(capturestudio_cache_root: Union[str, Path], cam_name: str) -> 
     -------
     Path
     """
-    return Path(capturestudio_cache_root) / 'orbbec' / f'cam{int(cam_name.split(" ", 1)[0]):02d}' / '.staged'
+    return cam_cache_path(capturestudio_cache_root, cam_name) / '.staged'
 
 
-def _extract_orbbec_parameters_for_cam(captures_path_cam: Union[str, Path], cam_data: dict) -> None:
+def _extract_orbbec_parameters_for_cam(captures_path_cam: Union[str, Path], cam_data: dict) -> bool:
     """
-    Extract camera parameters from JSON and store as numpy arrays.
+    Extract camera parameters from JSON and store as numpy arrays. Parameters already extracted are kept.
 
     Parameters
     ----------
@@ -82,61 +98,29 @@ def _extract_orbbec_parameters_for_cam(captures_path_cam: Union[str, Path], cam_
 
     Returns
     -------
-    None
-
+    bool
+        Always True.
     """
-    captures_path_cam = Path(captures_path_cam)
-    param_dir = captures_path_cam / 'parameters'
-    param_dir.mkdir(parents=True, exist_ok=True)
-
-    # Color intrinsics (3x3)
-    if not (param_dir / 'color_intri.npy').exists():
-        c_intri = np.array([
-            [cam_data['color']['intrinsic']['fx'], 0, cam_data['color']['intrinsic']['cx']],
-            [0, cam_data['color']['intrinsic']['fy'], cam_data['color']['intrinsic']['cy']],
+    def intrinsics(profile: dict) -> np.ndarray:
+        return np.array([
+            [profile['intrinsic']['fx'], 0, profile['intrinsic']['cx']],
+            [0, profile['intrinsic']['fy'], profile['intrinsic']['cy']],
             [0, 0, 1]
-        ], dtype=np.float32)
-        np.save(str(param_dir / 'color_intri.npy'), c_intri)
+        ], dtype=np.float32)  # (3, 3)
 
-    # Color distortion (8,)
-    if not (param_dir / 'color_dist.npy').exists():
-        c_dist = np.array([
-            cam_data['color']['distortion']['k1'],
-            cam_data['color']['distortion']['k2'],
-            cam_data['color']['distortion']['p1'],
-            cam_data['color']['distortion']['p2'],
-            cam_data['color']['distortion']['k3'],
-            cam_data['color']['distortion'].get('k4', 0),
-            cam_data['color']['distortion'].get('k5', 0),
-            cam_data['color']['distortion'].get('k6', 0)
-        ], dtype=np.float32)
-        np.save(str(param_dir / 'color_dist.npy'), c_dist)
+    def distortion(profile: dict) -> np.ndarray:
+        dist = profile['distortion']
+        return np.array([dist['k1'], dist['k2'], dist['p1'], dist['p2'], dist['k3'], dist.get('k4', 0), dist.get('k5', 0), dist.get('k6', 0)], dtype=np.float32)  # (8,)
+
+    param_dir = Path(captures_path_cam) / 'parameters'
+    param_dir.mkdir(parents=True, exist_ok=True)
+    for modality in ('color', 'depth') if 'depth' in cam_data else ('color',):
+        if not (param_dir / f'{modality}_intri.npy').exists():
+            np.save(str(param_dir / f'{modality}_intri.npy'), intrinsics(cam_data[modality]))
+        if not (param_dir / f'{modality}_dist.npy').exists():
+            np.save(str(param_dir / f'{modality}_dist.npy'), distortion(cam_data[modality]))
 
     if 'depth' in cam_data:
-        # Depth intrinsics (3x3)
-        if not (param_dir / 'depth_intri.npy').exists():
-            d_intri = np.array([
-                [cam_data['depth']['intrinsic']['fx'], 0, cam_data['depth']['intrinsic']['cx']],
-                [0, cam_data['depth']['intrinsic']['fy'], cam_data['depth']['intrinsic']['cy']],
-                [0, 0, 1]
-            ], dtype=np.float32)
-            np.save(str(param_dir / 'depth_intri.npy'), d_intri)
-
-        # Depth distortion (8,)
-        if not (param_dir / 'depth_dist.npy').exists():
-            d_dist = np.array([
-                cam_data['depth']['distortion']['k1'],
-                cam_data['depth']['distortion']['k2'],
-                cam_data['depth']['distortion']['p1'],
-                cam_data['depth']['distortion']['p2'],
-                cam_data['depth']['distortion']['k3'],
-                cam_data['depth']['distortion'].get('k4', 0),
-                cam_data['depth']['distortion'].get('k5', 0),
-                cam_data['depth']['distortion'].get('k6', 0)
-            ], dtype=np.float32)
-            np.save(str(param_dir / 'depth_dist.npy'), d_dist)
-
-        # Depth to color extrinsic (4x4 homogeneous)
         if not (param_dir / 'depth_extri2color.npy').exists():
             extri2color = cam_data['depth'].get('extrinsic_to_color', {
                 "rot": [
@@ -162,13 +146,29 @@ def _extract_orbbec_parameters_for_cam(captures_path_cam: Union[str, Path], cam_
                     1.671700358390808
                 ]
             })
-            rot = np.array(extri2color['rot'], dtype=np.float32)
-            trans = np.array(extri2color['trans'], dtype=np.float32)
-            extri = np.eye(4, dtype=np.float32)
-            extri[:3, :3] = rot
-            extri[:3, 3] = trans
+            extri = np.eye(4, dtype=np.float32)  # (4, 4)
+            extri[:3, :3] = np.array(extri2color['rot'], dtype=np.float32)
+            extri[:3, 3] = np.array(extri2color['trans'], dtype=np.float32)
             np.save(str(param_dir / 'depth_extri2color.npy'), extri)
     return True
+
+
+def _extract_parameters_from_session(session_path: Path, cam_name: str, capturestudio_cache_path: Path) -> None:
+    """
+    Store a camera's intrinsics, distortion and depth-to-color extrinsics, read from the capture's camera profiles.
+
+    Parameters
+    ----------
+    session_path : Path
+        The capture folder holding ``session_metadata.json``.
+    cam_name : str
+        Full camera name, e.g. "001 (CL8K14100HK)".
+    capturestudio_cache_path : Path
+        The camera's cache folder, e.g. /mnt/fdata/CAPTURESTUDIO_CACHE/Thanos_2_Perf_1/orbbec/cam01.
+    """
+    with open(session_path / 'session_metadata.json', 'r') as f:
+        cam_profiles = json.load(f)['session_metadata']['cam_profiles']
+    _extract_orbbec_parameters_for_cam(capturestudio_cache_path, cam_profiles[PathUtils.cam_serial(cam_name)])
 
 
 def _from_nas_raw_to_capturestudio_cache_raw(nas_root: str, orbbec_id: str, cam_name: str, capturestudio_cache_root: str, force: bool = False):
@@ -188,20 +188,15 @@ def _from_nas_raw_to_capturestudio_cache_raw(nas_root: str, orbbec_id: str, cam_
     force : bool, optional
         Overwrite frames that are already in the cache.
     """
-    nas_root = Path(nas_root)
-    capturestudio_cache_root = Path(capturestudio_cache_root)
-
-    # extract d2c parameters from session_metadata.json
-    with open(_session_dir(nas_root, orbbec_id) / 'session_metadata.json', 'r') as f:
-        json_data = json.load(f)['session_metadata']['cam_profiles']
-    serial = cam_name.split(' ', 1)[1].strip('() ')
-    _extract_orbbec_parameters_for_cam(Path(capturestudio_cache_root) / 'orbbec' / f'cam{int(cam_name.split(" ", 1)[0]):02d}', json_data[serial])
+    session_path = _session_dir(nas_root, orbbec_id)
+    capturestudio_cache_path = cam_cache_path(capturestudio_cache_root, cam_name)
+    _extract_parameters_from_session(session_path, cam_name, capturestudio_cache_path)
 
     for subfolder in ['raw_color', 'mask', 'flow_fwd', 'flow_bwd', 'raw_depth', 'depth_aligned', 'depth_filtering_bilateral_spatial', 'depth_filtering_bilateral_temporal']:
-        nas_path = _session_dir(nas_root, orbbec_id) / subfolder / cam_name
+        nas_path = session_path / subfolder / cam_name
         if not nas_path.exists():
             continue
-        cache_path = capturestudio_cache_root / 'orbbec' / f'cam{int(cam_name.split(" ", 1)[0]):02d}' / subfolder.replace('raw_', '')
+        cache_path = capturestudio_cache_path / subfolder.replace('raw_', '')
         cache_path.mkdir(parents=True, exist_ok=True)
         for item in nas_path.iterdir():
             if item.is_file() and (force or not (cache_path / item.name).exists()):
@@ -230,29 +225,22 @@ def _from_nas_h5_to_nas_cache_h5(nas_root: str, orbbec_id: str, cam_name: str, n
         return True
     if not nas_cache_path.exists():
         nas_cache_path.mkdir(parents=True, exist_ok=True)
-    h5_files_to_be_copied = []
+    files_to_copy = []
     for item in nas_path.glob('*.h5'):
         if item.is_file():
             if (nas_cache_path / item.name).exists():
-                # check file size
-                if (nas_cache_path / item.name).stat().st_size != item.stat().st_size:
-                    # delete the existing file and copy the new one
-                    (nas_cache_path / item.name).unlink()
-                else:
-                    # file already exists and is the same size, skip copying
+                if (nas_cache_path / item.name).stat().st_size == item.stat().st_size:
                     continue
-            # add to copy list
-            h5_files_to_be_copied.append((item, nas_cache_path / item.name))
+                (nas_cache_path / item.name).unlink()
+            files_to_copy.append((item, nas_cache_path / item.name))
 
-    # Download session_metadata.json (only for first camera)
-    if int(cam_name.split(' ', 1)[0]) == 1:
-        nas_metadata_path = _session_dir(nas_root, orbbec_id) / 'session_metadata.json'
-        nas_cache_metadata_path = _session_dir(nas_cache_root, orbbec_id) / 'session_metadata.json'
+    if PathUtils.cam_index(cam_name) == 1:
+        nas_metadata_path = nas_path.parent / 'session_metadata.json'
+        nas_cache_metadata_path = nas_cache_path.parent / 'session_metadata.json'
         if nas_metadata_path.exists() and not nas_cache_metadata_path.exists():
-            h5_files_to_be_copied.append((nas_metadata_path, nas_cache_metadata_path))
+            files_to_copy.append((nas_metadata_path, nas_cache_metadata_path))
 
-    # start copying files and show progress
-    for i, (src, dst) in enumerate(h5_files_to_be_copied):
+    for src, dst in files_to_copy:
         sendfile_copy(src, dst)
     return True
 
@@ -357,13 +345,9 @@ def _from_nas_cache_h5_to_capturestudio_cache_raw(nas_cache_root: str, orbbec_id
         Overwrite frames that are already in the cache.
     """
     session_path = _session_dir(nas_cache_root, orbbec_id)
-    capturestudio_cache_path = Path(capturestudio_cache_root) / 'orbbec' / f'cam{int(cam_name.split(" ", 1)[0]):02d}'
+    capturestudio_cache_path = cam_cache_path(capturestudio_cache_root, cam_name)
     capturestudio_cache_path.mkdir(parents=True, exist_ok=True)
-
-    with open(session_path / 'session_metadata.json', 'r') as f:
-        json_data = json.load(f)['session_metadata']['cam_profiles']
-    serial = cam_name.split(' ', 1)[1].strip('() ')
-    _extract_orbbec_parameters_for_cam(capturestudio_cache_path, json_data[serial])
+    _extract_parameters_from_session(session_path, cam_name, capturestudio_cache_path)
     if not (capturestudio_cache_path.parent / 'session_metadata.json').exists():
         sendfile_copy(session_path / 'session_metadata.json', capturestudio_cache_path.parent / 'session_metadata.json')
 
@@ -393,7 +377,6 @@ def _detect_nas_format(nas_root: str, orbbec_id: str) -> Literal['raw', 'h5']:
     if (nas_path / 'raw_color').exists():
         return 'raw'
 
-    # find the first camer folder (i.e. a folder that starts with numbers3 digits, followed by a space and a camera SN in parentheses)
     first_camera_folder = next((d for d in nas_path.iterdir() if d.is_dir() and d.name[0:3].isdigit() and ' (' in d.name), None)
     if first_camera_folder is None:
         raise ValueError(f"Could not find any camera folder in {nas_path}. Expected a folder starting with 3 digits followed by a space and a camera SN in parentheses.")
