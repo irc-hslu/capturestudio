@@ -558,7 +558,6 @@ class CapturestudioVirtualDynamicForegroundModernGL(CapturestudioVirtualDynamicF
                     target_w2c=target_w2c,
                     voxel_size_m=0.006,
                     angle_power=4.0,
-                    refine_registration="deformation_pyramid",
                 )
             elif self._blending_strategy.startswith("merge") and self._blending_strategy != "merge:naive":
                 raise NotImplementedError(f"Unsupported blending strategy: {self._blending_strategy}")

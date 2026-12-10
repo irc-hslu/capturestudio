@@ -347,7 +347,6 @@ def blend_point_cloud(
     *,
     voxel_size_m: float = 0.01,
     angle_power: float = DEFAULT_ANGULAR_EXPONENT,
-    refine_registration: Optional[Literal['pauly', 'deformation_pyramid']] = None,
 ) -> o3d.geometry.PointCloud:
     """
     Fuse synchronized RGB-D views into one point cloud, weighted by view agreement with a target camera.
@@ -365,8 +364,6 @@ def blend_point_cloud(
         Voxel size in meters.
     angle_power : float
         Exponent of the view-agreement weight.
-    refine_registration : Optional[Literal['pauly', 'deformation_pyramid']]
-        Accepted for compatibility and currently ignored: views are fused without non-rigid refinement.
 
     Returns
     -------
