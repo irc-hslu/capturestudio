@@ -7,7 +7,7 @@ from typing import Any, List, Sequence, Tuple, Union
 
 import numpy as np
 
-from utils.misc import log
+from utils.misc import PathUtils, log
 
 
 @dataclass(frozen=True)
@@ -511,12 +511,13 @@ class Pipeline:
 
         svg_text = svg.finish()
         svg_path = Path(svg_path)
-        if svg_path.suffix in ['.pdf', '.png', '.eps']:
-            import cairosvg
-            getattr(cairosvg, f'svg2{svg_path.suffix[1:]}')(bytestring=svg_text.encode('utf-8'), write_to=str(svg_path))
-        elif svg_path.suffix == '.svg':
-            with open(svg_path.with_suffix('.svg'), "w", encoding="utf-8") as f:
-                f.write(svg_text)
-        else:
+        if svg_path.suffix not in ['.svg', '.pdf', '.png', '.eps']:
             raise ValueError(f"Unsupported SVG output format: {svg_path.suffix}. Use .svg or .pdf.")
+        svg_path.parent.mkdir(parents=True, exist_ok=True)
+        with PathUtils.atomic_path(svg_path) as tmp_path:
+            if svg_path.suffix == '.svg':
+                tmp_path.write_text(svg_text, encoding='utf-8')
+            else:
+                import cairosvg
+                getattr(cairosvg, f'svg2{svg_path.suffix[1:]}')(bytestring=svg_text.encode('utf-8'), write_to=str(tmp_path))
         log(f'[{self.__class__.__name__}::to_svg] Pipeline plot exported to {svg_path}')
