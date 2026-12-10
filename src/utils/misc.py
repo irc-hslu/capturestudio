@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import enum
 import hashlib
 import importlib
@@ -599,6 +600,81 @@ class PathUtils:
         return file_path.with_name(f'.{file_path.name}.{os.getpid()}-{threading.get_ident()}.tmp')
 
     @classmethod
+    @contextlib.contextmanager
+    def atomic_path(cls, file_path: Path) -> Iterator[Path]:
+        """
+        Write a file atomically: the caller writes to the yielded temporary path, which is renamed onto `file_path` once
+        the block completes. If the block fails, the temporary file is removed and `file_path` is left untouched.
+
+        Parameters
+        ----------
+        file_path : Path
+            The final path of the file.
+
+        Yields
+        ------
+        Path
+            The temporary path to write to, see :meth:`tmp_path`.
+        """
+        tmp_path = cls.tmp_path(Path(file_path))
+        try:
+            yield tmp_path
+            os.replace(tmp_path, file_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def cam_index(cam_name: str) -> int:
+        """
+        Physical index of a camera from its capture folder name.
+
+        Parameters
+        ----------
+        cam_name : str
+            Camera folder name, e.g. "001 (CL8K14100HK)".
+
+        Returns
+        -------
+        int
+            e.g. 1.
+        """
+        return int(cam_name.split(' ', 1)[0])
+
+    @classmethod
+    def cache_cam_name(cls, cam_name: str) -> str:
+        """
+        Name of a camera's folder in the CaptureStudio cache.
+
+        Parameters
+        ----------
+        cam_name : str
+            Camera folder name in the capture, e.g. "001 (CL8K14100HK)".
+
+        Returns
+        -------
+        str
+            e.g. "cam01".
+        """
+        return f'cam{cls.cam_index(cam_name):02d}'
+
+    @staticmethod
+    def cam_serial(cam_name: str) -> str:
+        """
+        Serial number of a camera from its capture folder name.
+
+        Parameters
+        ----------
+        cam_name : str
+            Camera folder name, e.g. "001 (CL8K14100HK)".
+
+        Returns
+        -------
+        str
+            e.g. "CL8K14100HK".
+        """
+        return cam_name.split(' ', 1)[1].strip('() ')
+
+    @classmethod
     def write_file(cls, file_path: Path, data: Union[np.ndarray, torch.Tensor, bytes], png_type: Literal["depth", "flow", "generic"] = "generic", fsync: bool = True) -> None:
         """
         Store `data` at `file_path` in one atomic write: the file is written next to its destination and renamed into
@@ -671,13 +747,11 @@ class PathUtils:
         else:
             raise ValueError(f"Unsupported file extension: {ext}")
 
-        tmp_path = cls.tmp_path(file_path)
-        with open(tmp_path, "wb") as f:
+        with cls.atomic_path(file_path) as tmp_path, open(tmp_path, "wb") as f:
             f.write(payload)
             if fsync:
                 f.flush()
                 os.fsync(f.fileno())
-        os.replace(tmp_path, file_path)
 
     @classmethod
     def resources_path(cls) -> Path:
@@ -819,9 +893,7 @@ def prefetch(fn: Callable[[Any], Any], items: Iterable[Any], num_workers: int = 
     try:
         while pending:
             result = pending.popleft().result()
-            for item in items:
-                pending.append(pool.submit(fn, item))
-                break
+            pending.extend(pool.submit(fn, item) for item in itertools.islice(items, 1))
             yield result
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
@@ -1052,6 +1124,9 @@ def get_of_estimator():
     with OF_ESTIMATOR_LOCK:
         if OF_ESTIMATOR is None:
             of_estimator_ckpt = str(PathUtils.checkpoints_path() / 'videoflow' / 'BOF_sintel.pth')
+            submodules_path = str(PathUtils.resources_path() / 'submodules')
+            if submodules_path not in sys.path:
+                sys.path.insert(0, submodules_path)
             if importlib.util.find_spec('alt_cuda_corr') is None:
                 sys.modules['alt_cuda_corr'] = types.ModuleType('alt_cuda_corr')
             from videoflow.core.Networks import build_network

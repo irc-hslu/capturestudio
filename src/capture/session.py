@@ -28,7 +28,7 @@ from celery.canvas import chain
 from celery.result import AsyncResult
 
 from tasks.calibration import DEFAULT_CALIBRATION_PATTERN
-from tasks.download import staged_marker
+from tasks.download import cam_cache_path, staged_marker
 from tasks.pipeline import TaskSpec, GroupSpec, ChainSpec, ChordSpec, Stage, Pipeline
 from utils.excel import ExcelUtils
 from utils.misc import log, PathUtils, env_get
@@ -89,7 +89,7 @@ class CaptureSession:
                 nas_root=session.system.nas_root,
                 local_root=str(session.system.fs.get_root()),
                 experiment_name=session.system.experiment_name,
-                cam_names=[_.name for _ in sorted([d for d in session.system.fs.get_root().iterdir() if d.is_dir() and d.name != 'caliscope'], key=lambda p: int(p.name.split(' ')[0]))],
+                cam_names=[_.name for _ in sorted([d for d in session.system.fs.get_root().iterdir() if d.is_dir() and d.name != 'caliscope'], key=lambda p: PathUtils.cam_index(p.name))],
                 store_using_h5=session.system.store_using_h5,
                 termination_event=session.system.nas_termination_event,
             )
@@ -127,19 +127,19 @@ class CaptureSession:
         ]
         for stager in self.stagers:
             stager.start()
-        log(f'Live staging into {cache_root} with {num_workers} workers', 'info')
+        log(f'[{self.__class__.__name__}::start_live_staging] Live staging into {cache_root} with {num_workers} workers', 'info')
 
     def finish_live_staging(self, timeout: float = 600.0):
         """Let the live stagers stage the last batches and finalize their cameras, after storage has stopped."""
         if not self.stagers:
             return
-        log('Finishing live staging...', 'info')
+        log(f'[{self.__class__.__name__}::finish_live_staging] Finishing live staging...', 'info')
         self.staging_termination_event.set()
         deadline = time.monotonic() + timeout
         for stager in self.stagers:
             stager.join(timeout=max(0.0, deadline - time.monotonic()))
             if stager.is_alive():
-                log(f'Live staging of {stager.cam_names} did not finish in time; capture.submit will finish it.', 'warning')
+                log(f'[{self.__class__.__name__}::finish_live_staging] Live staging of {stager.cam_names} did not finish in time; capture.submit will finish it.', 'warning')
                 stager.terminate()
         self.stagers.clear()
 
@@ -156,7 +156,7 @@ class CaptureSession:
             try:
                 for p in self.system.producers:
                     if not p.profile_path.exists():
-                        log(f'Missing camera profile for {p.camera_sn}: {p.profile_path}', 'warning')
+                        log(f'[{self.__class__.__name__}::stop] Missing camera profile for {p.camera_sn}: {p.profile_path}', 'warning')
                         continue
                     with open(p.profile_path, 'r') as f:
                         self.session_metadata['cam_profiles'][p.camera_sn] = json.load(f)
@@ -178,17 +178,14 @@ class CaptureSession:
         metadata_path = self.system.fs.get_root() / 'session_metadata.json'
         with open(metadata_path, 'w') as f:
             json.dump(self.state(), f, indent=2, default=str)
-        log(f'Saved session metadata to {metadata_path}', 'debug')
+        log(f'[{self.__class__.__name__}::_save_session_metadata] Saved session metadata to {metadata_path}', 'debug')
         if self.system.nas_uploader is not None and self.system.nas_uploader.nas_fs is not None:
             if isinstance(self.system.nas_uploader.nas_fs, LocalFilesystem):
                 self.system.nas_uploader.nas_fs.mkdir('caliscope')
-                self.system.nas_uploader.nas_fs.store(str(self.system.fs.get_root() / 'session_metadata.json'),
-                                                      str(self.system.fs.get_root() / 'session_metadata.json').replace(str(self.system.nas_uploader.local_root),
-                                                                                                                       str(self.system.nas_uploader.nas_root)))
+                self.system.nas_uploader.nas_fs.store(str(metadata_path), str(metadata_path).replace(str(self.system.nas_uploader.local_root), str(self.system.nas_uploader.nas_root)))
             else:
-                self.system.nas_uploader.nas_fss.upload_file(self.system.nas_uploader.nas_root, str(self.system.fs.get_root() / 'session_metadata.json'),
-                                                             overwrite=False, create_parents=True, progress_bar=False)
-            log('Uploaded session metadata to NAS', 'debug')
+                self.system.nas_uploader.nas_fss.upload_file(self.system.nas_uploader.nas_root, str(metadata_path), overwrite=False, create_parents=True, progress_bar=False)
+            log(f'[{self.__class__.__name__}::_save_session_metadata] Uploaded session metadata to NAS', 'debug')
 
     @classmethod
     def capture_path(cls, session_name: str) -> Path:
@@ -460,7 +457,37 @@ class SyncedSession:
         """
         root = self.nas_path if self.nas_storage_type == 'h5' else self.nas_path / 'raw_color'
         return sorted([item for item in root.iterdir() if item.is_dir() and not item.name.startswith('_') and item.name not in ['caliscope']],
-                      key=lambda x: int(x.name.split(' ', 1)[0]))
+                      key=lambda x: PathUtils.cam_index(x.name))
+
+    @property
+    def staged_cam_folders(self) -> List[Path]:
+        """
+        Camera folders of the capture, restricted to the cameras present in the CaptureStudio cache once anything has
+        been staged there.
+
+        Returns
+        -------
+        List[Path]
+        """
+        if not (self.capturestudio_cache_path / 'orbbec').exists():
+            return self.nas_cam_folders
+        return [item for item in self.nas_cam_folders if self.cam_dir(item.name).exists()]
+
+    def cam_dir(self, nas_cam_name: str) -> Path:
+        """
+        Folder of a camera in the session's CaptureStudio cache.
+
+        Parameters
+        ----------
+        nas_cam_name : str
+            Camera folder name, e.g. "001 (CL8K14100HK)".
+
+        Returns
+        -------
+        Path
+            e.g. $CAPTURESTUDIO_CACHE/Captures_Apr_May_2025/Thanos_2_Perf_1/orbbec/cam01.
+        """
+        return cam_cache_path(self.capturestudio_cache_path, nas_cam_name)
 
     def cam_has_depth(self, nas_cam_name: str) -> bool:
         """
@@ -476,11 +503,11 @@ class SyncedSession:
         -------
         bool
         """
-        serial = nas_cam_name.split(' ', 1)[1].strip('() ')
+        serial = PathUtils.cam_serial(nas_cam_name)
         cam_profiles = self.session_metadata.get('session_metadata', {}).get('cam_profiles', {})
         if serial in cam_profiles:
             return 'depth' in cam_profiles[serial]
-        depth_dir = self.capturestudio_cache_path / 'orbbec' / f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}' / 'depth'
+        depth_dir = self.cam_dir(nas_cam_name) / 'depth'
         return depth_dir.exists() and any(depth_dir.iterdir())
 
     def download_from_nas(self, force: bool = False) -> 'SyncedSession':
@@ -520,11 +547,9 @@ class SyncedSession:
         download_tasks = []
         for nas_cam_folder in nas_cam_folders:
             nas_cam_name = nas_cam_folder.name
-            cc_cam_name = f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}'
-
-            already_staged = staged_marker(self.capturestudio_cache_path, nas_cam_name).exists() or any((self.capturestudio_cache_path / 'orbbec' / cc_cam_name / 'color').glob('*.jpg'))
+            already_staged = staged_marker(self.capturestudio_cache_path, nas_cam_name).exists() or any((self.cam_dir(nas_cam_name) / 'color').glob('*.jpg'))
             if already_staged and not force:
-                log(f"[{self.session_name}::download_from_nas] Camera {cc_cam_name} already exists in {self.capturestudio_cache_path}. Skipping download.", 'debug')
+                log(f"[{self.session_name}::download_from_nas] Camera {PathUtils.cache_cam_name(nas_cam_name)} already exists in {self.capturestudio_cache_path}. Skipping download.", 'debug')
                 continue
 
             download_tasks.append(
@@ -579,13 +604,13 @@ class SyncedSession:
             should_sync = local_should_sync
 
             local_should_generate_multiview_videos = False
-            if not (self.capturestudio_cache_root / 'orbbec' / 'multiview_color.mp4').exists() or not (self.capturestudio_cache_root / 'orbbec' / 'multiview_depth.mp4').exists():
+            if not (self.capturestudio_cache_path / 'orbbec' / 'multiview_color.mp4').exists() or not (self.capturestudio_cache_path / 'orbbec' / 'multiview_depth.mp4').exists():
                 log(f"[{self.session_name}::synchronize] Multiview videos do not exist. Will generate them.", 'debug')
                 local_should_generate_multiview_videos = True
             should_generate_multiview_videos = local_should_generate_multiview_videos
 
             if not should_sync and not should_generate_multiview_videos and not force:
-                log("All cameras are synchronized and videos generated. Skipping synchronization.", 'info')
+                log(f"[{self.session_name}::synchronize] All cameras are synchronized and videos generated. Skipping synchronization.", 'info')
                 return self
 
         multiview_video_generation_tasks = GroupSpec(
@@ -643,23 +668,20 @@ class SyncedSession:
         return self
 
     def calibrate(self, calibration_method: Literal['Caliscope', 'MultiCamCalib', 'HSLU'], start_offset: int = 0, total_frames: int = -1, rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None, board_square_size_cm: Optional[float] = None) -> 'SyncedSession':
-        nas_cam_folders = self.nas_cam_folders
-        if (self.capturestudio_cache_path / 'orbbec').exists():
-            nas_cam_folders = [item for item in nas_cam_folders if (self.capturestudio_cache_path / 'orbbec' / f'cam{int(item.name.split(" ", 1)[0]):02d}').exists()]
         if calibration_method == 'Caliscope':
             video_generation_tasks = [
                 TaskSpec(
                     name='calibration.generate_caliscope_videos',
                     kwargs=dict(
                         capturestudio_cache_root=str(self.capturestudio_cache_path),
-                        cam_name=f'cam{int(nas_cam_folder.name.split(" ", 1)[0]):02d}',
+                        cam_name=PathUtils.cache_cam_name(nas_cam_folder.name),
                         start_offset=start_offset,
                         total_frames=total_frames,
                         fps=30,
                         rotate=rotate
                     )
                 )
-                for nas_cam_folder in nas_cam_folders
+                for nas_cam_folder in self.staged_cam_folders
             ]
             config_generation_task = TaskSpec(
                 name='calibration.generate_caliscope_config',
@@ -681,13 +703,11 @@ class SyncedSession:
             self._pipeline.stages.append(calibration_stage)
 
         elif calibration_method.upper() == 'HSLU':
-            nas_cam_folders = self.nas_cam_folders
             all_cam_tasks = []
             all_corner_3d_dirs = []
-            for nas_cam_folder in nas_cam_folders:
+            for nas_cam_folder in self.nas_cam_folders:
                 nas_cam_name = nas_cam_folder.name
-                cc_cam_name = f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}'
-                cam_dir = self.capturestudio_cache_path / 'orbbec' / cc_cam_name
+                cam_dir = self.cam_dir(nas_cam_name)
 
                 has_depth = self.cam_has_depth(nas_cam_name)
                 assert has_depth, 'For our calibration method to work all cameras need to record depth! Stay tuned for updates to support mixed recording modes.'
@@ -765,14 +785,10 @@ class SyncedSession:
         if rotate is not None:
             assert rotate in ['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'], f"Invalid rotate value: {rotate}. Must be one of '90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180'."
 
-        nas_cam_folders = self.nas_cam_folders
-        if (self.capturestudio_cache_path / 'orbbec').exists():
-            nas_cam_folders = [item for item in nas_cam_folders if (self.capturestudio_cache_path / 'orbbec' / f'cam{int(item.name.split(" ", 1)[0]):02d}').exists()]
         all_cam_tasks = []
-        for nas_cam_folder in nas_cam_folders:
+        for nas_cam_folder in self.staged_cam_folders:
             nas_cam_name = nas_cam_folder.name
-            cc_cam_name = f'cam{int(nas_cam_name.split(" ", 1)[0]):02d}'
-            cam_dir = self.capturestudio_cache_path / 'orbbec' / cc_cam_name
+            cam_dir = self.cam_dir(nas_cam_name)
             mask_generation_tasks = ChainSpec(
                 parts=[
                     TaskSpec(

@@ -12,13 +12,13 @@ You will:
 ## 1. One-time setup
 
 **Requirements**: Linux, Python 3.12, [uv](https://docs.astral.sh/uv/), an NVIDIA GPU for segmentation and
-Gaussian splats, Docker (for the message broker), and Orbbec Femto Bolt cameras wired for hardware sync.
+Gaussian splats with the CUDA 12.8 toolkit (PyTorch is built for it), Docker (for the message broker), and Orbbec Femto Bolt cameras wired for hardware sync.
 
 1. Get the code and install it:
 
    ```bash
    git clone --recurse-submodules git@github.com:irc-hslu/capturestudio.git && cd capturestudio
-   uv sync
+   CUDA_HOME=/usr/local/cuda-12.8 uv sync
    cp .env.example .env
    ```
 

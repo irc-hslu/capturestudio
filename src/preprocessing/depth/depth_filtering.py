@@ -232,7 +232,6 @@ def generate_filtered_depth_maps(depth_dir: str, color_dir: str, mask_dir: str, 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # force = False
     out_depth_files = [out_dir / df.with_suffix(f'.{depth_format}').name for df in depth_files]
     if all([out_file.exists() and depth_format == 'png' and PathUtils.verify_file(out_file) for out_file in out_depth_files]) and not force:
         log(f"\tFiltered depth maps already exist for {depth_dir}. Skipping filtering.", 'debug')
