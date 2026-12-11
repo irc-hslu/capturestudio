@@ -220,14 +220,9 @@ def generate_multiview_video(capturestudio_cache_path: str, subfolder: Literal['
         # Highlight the satellite frame which is the main frame
         resized_frames[main_idx] = cv2.rectangle(resized_frames[main_idx], (0, 0), (small_width - 1, small_height - 1), (144, 238, 144), 1)
 
-        if len(all_cam_dirs) == 7:
-            # Create a black frame for the 8th slot
-            black_frame = np.zeros((small_height, small_width, 3), dtype=np.uint8)
-            # Append it so the 8-cam logic works seamlessly
-            resized_frames.append(black_frame)
-            num_cams_for_layout = 8
-        else:
-            num_cams_for_layout = len(all_cam_dirs)
+        num_cams_for_layout = min((n for n in (4, 5, 6, 8, 12) if n >= len(all_cam_dirs)), default=len(all_cam_dirs))
+        black_frame = np.zeros((small_height, small_width, 3), dtype=np.uint8)  # (H, W, 3)
+        resized_frames += [black_frame.copy() for _ in range(num_cams_for_layout - len(resized_frames))]
 
         # create frame
         if num_cams_for_layout == 12:
@@ -263,7 +258,7 @@ def generate_multiview_video(capturestudio_cache_path: str, subfolder: Literal['
                 np.concatenate(resized_frames, axis=1),
             ], axis=0)
         else:
-            raise ValueError(f"Unsupported number of cameras: {num_cams_for_layout}. Expected 4-8, 12 cameras for multicam depth video generation.")
+            raise ValueError(f"Unsupported number of cameras: {len(all_cam_dirs)}. At most 12 cameras fit the multicam video layout.")
 
         if video_writer is None:
             video_writer = cv2.VideoWriter(
