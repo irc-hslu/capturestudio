@@ -554,7 +554,8 @@ class VisUtils:
         # --- Input Validation ---
         assert n_dims == 3, "Input points tensor must have shape (N, 3)."
         assert n_points >= 2, "Need at least 2 points to define a curve."
-        assert n_points > degree >= 1, "Degree must be at least 1 and less than N-1."
+        assert degree >= 1, "Degree must be at least 1."
+        degree = min(degree, n_points - 1)
 
         # --- Handle Simple Cases (N=2 or degree=1 -> Straight line) ---
         if n_points == 2 or degree == 1:

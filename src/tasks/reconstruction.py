@@ -31,7 +31,6 @@ def _reconstruction(
         gs_regressor_checkpoint: str = 'gpsgaussian/gps-154-best.pth',
         orbit_type: Literal['audience', 'interpolated'] = 'interpolated',
         force: bool = False,
-        calibration_method: Literal['MultiCamCalib', 'Caliscope'] = 'Caliscope',
         rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
         camera_orbit_velocity: float = 0.3,
         save_ply: bool = False):
@@ -46,7 +45,6 @@ def _reconstruction(
 
     dataset_ = MultiSessionDataset(
         calibration_session_name=calibration_session_name,
-        calibration_method=calibration_method,
         session_names=[capturestudio_cache_root.name],
         cam_indices=cam_idx,
         n_cams_per_sample=-1,
@@ -194,7 +192,6 @@ def pcd_reconstruction(capturestudio_cache_root: str,
                        disparity_estimator_checkpoint: str = 'gpsgaussian/gps-154-best.pth',
                         orbit_type: Literal['audience', 'interpolated'] = 'interpolated',
                        force: bool = False,
-                       calibration_method: Literal['MultiCamCalib', 'Caliscope'] = 'MultiCamCalib',
                        rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
                        camera_orbit_velocity: float = 0.3,
                        save_ply: bool = False):
@@ -212,7 +209,6 @@ def pcd_reconstruction(capturestudio_cache_root: str,
         disparity_estimator_checkpoint=disparity_estimator_checkpoint,
         orbit_type=orbit_type,
         force=force,
-        calibration_method=calibration_method,
         rotate=rotate,
         camera_orbit_velocity=camera_orbit_velocity,
         save_ply=save_ply
@@ -234,7 +230,6 @@ def gs_reconstruction(capturestudio_cache_root: str,
                       gs_regressor_checkpoint: str = 'gpsgaussian/gps-154-best.pth',
                       orbit_type: Literal['audience', 'interpolated'] = 'interpolated',
                       force: bool = False,
-                      calibration_method: Literal['MultiCamCalib', 'Caliscope'] = 'MultiCamCalib',
                       rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
                       camera_orbit_velocity: float = 0.3,
                       save_ply: bool = False):
@@ -254,7 +249,6 @@ def gs_reconstruction(capturestudio_cache_root: str,
         gs_regressor_checkpoint=gs_regressor_checkpoint,
         orbit_type=orbit_type,
         force=force,
-        calibration_method=calibration_method,
         rotate=rotate,
         camera_orbit_velocity=camera_orbit_velocity,
         save_ply=save_ply

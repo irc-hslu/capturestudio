@@ -1111,7 +1111,7 @@ class AudienceViewAnchoredCameraOrbit_bak(CameraOrbit):
                      **trajectory_kwargs) -> 'AudienceViewAnchoredCameraOrbit':
         from utils.calib import CalibrationData
         if calibration_data_from_folder is None:
-            calibration_data = CalibrationData.from_session(calibration_session, method=calibration_method)
+            calibration_data = CalibrationData.from_session(calibration_session)
         else:
             calibration_data = CalibrationData.from_session_folder(calibration_data_from_folder)
         if image_size_hw is not None:

@@ -276,10 +276,8 @@ class FrameCreator(metaclass=abc.ABCMeta):
         """
         if num_cameras == 0:
             return N0FrameCreator(**kwargs)  # if (rotate is None or rotate == '180') else N0FrameCreator90(**kwargs)
-        elif num_cameras == 3:
-            return N3FrameCreator(**kwargs)
-        elif num_cameras == 4:
-            return N4FrameCreator(**kwargs)  # if (rotate is None or rotate == '180') else N4FrameCreator90(**kwargs)
+        elif num_cameras <= 4:
+            return N4FrameCreator(num_satellites=num_cameras, **kwargs)
         elif num_cameras == 5:
             return N5FrameCreator(**kwargs) if (rotate is None or rotate == '180') else N5FrameCreator90(rotate=rotate, **kwargs)
         elif num_cameras == 6:
@@ -289,7 +287,7 @@ class FrameCreator(metaclass=abc.ABCMeta):
         elif num_cameras == 12 and (rotate is None or rotate == '180'):
             return N12FrameCreator(**kwargs)
         else:
-            raise ValueError(f"Unsupported number of cameras: {num_cameras}. Currently up to 8 cameras are supported.")
+            raise ValueError(f"Unsupported number of cameras: {num_cameras}. Layouts exist for 1-6, 8 and 12 cameras.")
 
 
 class N0FrameCreator(FrameCreator):
@@ -352,9 +350,18 @@ class N4FrameCreator(FrameCreator):
     """
     num_satellites: int = 4
 
-    def __init__(self, main_size_hw: Tuple[int, int] = (1024, 1024), *args, **kwargs):
+    def __init__(self, main_size_hw: Tuple[int, int] = (1024, 1024), *args, num_satellites: Optional[int] = None, **kwargs):
+        """
+        Parameters
+        ----------
+        main_size_hw : Tuple[int, int]
+            Height and width of the main camera tile.
+        num_satellites : int, optional
+            How many satellite cameras share the row below the main tile; defaults to the class's own count.
+        """
         super().__init__(*args, **kwargs)
         self.main_size_hw = main_size_hw
+        self.num_satellites = num_satellites or self.num_satellites
         n = self.num_satellites
         self.satellite_size_hw = int(main_size_hw[0] * (main_size_hw[1] // n) / main_size_hw[1]), main_size_hw[1] // n
         self.grid_size_hw = (main_size_hw[0] + self.satellite_size_hw[0], main_size_hw[1])

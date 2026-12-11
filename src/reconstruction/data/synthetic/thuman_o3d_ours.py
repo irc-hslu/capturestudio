@@ -388,7 +388,6 @@ class THumanUtilsO3d:
     @classmethod
     def create_cameras_from_calibration(cls,
                                         calibration_session_name: str,
-                                        calibration_method: Literal['Caliscope', 'MultiCamCalib'] = 'MultiCamCalib',
                                         image_size: Tuple[int, int] = (1024, 1024),
                                         cam_idx: Union[Literal['all'], List['int']] = 'all',
                                         align_to_yup: bool = False,
@@ -401,7 +400,6 @@ class THumanUtilsO3d:
 
         Args:
             calibration_session_name (str): Name of the calibration session.
-            calibration_method (Literal['Caliscope', 'MultiCamCalib']): Method used for calibration.
             image_size (Tuple[int, int]): Size of the images to be used for the cameras (width, height).
             cam_idx (Union[Literal['all'], List[int]]): Indices of cameras to use. If 'all', use all cameras.
             align_to_yup (bool): If True, align cameras to Y-up orientation.
@@ -422,7 +420,6 @@ class THumanUtilsO3d:
             calibration_data = CalibrationData.from_session(
                 calibration_session_name,
                 idx=cam_idx,
-                method=calibration_method
             )
         # alter the intrinsics to be 1K
         calibration_data = calibration_data.resize(*image_size)
@@ -1155,7 +1152,6 @@ class THumanUtilsO3d:
 #
 #     cameras_ = THumanUtilsO3d.create_cameras_from_calibration(
 #         calibration_session_name=CALIBRATION_SESSION_NAME,
-#         calibration_method=CALIBRATION_METHOD,
 #         image_size=(1024, 1024),
 #         cam_idx='all',
 #         align_to_yup=True,
