@@ -503,6 +503,7 @@ class SyncProcess(Process):
         signal.signal(signal.SIGINT, self.sig_handler)
 
         processed = [0] * self.num_cameras
+        Path(self.file_fpath).parent.mkdir(parents=True, exist_ok=True)
         self._file = open(self.file_fpath, "wb")
 
         try:
