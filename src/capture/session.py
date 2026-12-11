@@ -1306,8 +1306,9 @@ if __name__ == "__main__":
         session_.start()
         log('Capture started - press Ctrl+C to stop...', 'info')
         # playsound(PathUtils.resources_path() / "audio" / "start.mp3", block=False)
-        while True:
+        while not (failed := capture_system_.failed_processes()):
             time.sleep(1)
+        log(f'Capture process(es) died: {", ".join(failed)}. Stopping the capture, see the error above.', 'error')
     except KeyboardInterrupt:
         log('Stopping capture...', 'info')
     finally:
@@ -1315,5 +1316,5 @@ if __name__ == "__main__":
         log('Capture stopped successfully', 'info')
 
     log(f'Capture saved at: {capture_system_.fs.get_root()}', 'info')
-    log(f'Process it with: PYTHONPATH=src python -m capture.submit --capture-path "{capture_system_.fs.get_root()}"' + (' --calibrate HSLU' if session_.is_calibration else ''), 'info')
+    log(f'Process it with: PYTHONPATH=src python -m capture.submit --capture-path "{capture_system_.fs.get_root()}"' + (' --calibrate hslu' if session_.is_calibration else ''), 'info')
     exit(0)

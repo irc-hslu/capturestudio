@@ -1774,33 +1774,69 @@ class CaptureSystem:
                 self.stop()
                 raise
 
+    def failed_processes(self) -> List[str]:
+        """
+        Name the essential capture processes that have died while recording.
+
+        A dead camera producer, storage consumer or sync process means frames are no longer captured, stored or matched,
+        so the capture should stop. The monitor is not essential and is left out.
+
+        Returns
+        -------
+        list of str
+            One label per dead process, empty while everything runs.
+        """
+        named = [(f'producer {p.camera_sn}', p) for p in self.producers] + [(f'storage {c.cam_name}', c) for c in self.consumers]
+        if self.sync_process is not None:
+            named.append(('sync', self.sync_process))
+        return [f'{name} (exit code {proc.exitcode})' for name, proc in named if proc.exitcode is not None]
+
+    def _stop_process(self, proc: Process, timeout: float, name: str):
+        """
+        Wait for a process to finish, and stop it forcibly if it does not.
+
+        A process left running would keep the cameras open, so after ``timeout`` it is asked to terminate and then
+        killed.
+
+        Parameters
+        ----------
+        proc : Process
+            The process to stop.
+        timeout : float
+            Seconds to wait for it to finish on its own.
+        name : str
+            Label used in the log.
+        """
+        if not proc.is_alive():
+            return
+        proc.join(timeout=timeout)
+        if proc.is_alive():
+            log(f'[{self.__class__.__name__}::stop] {name} did not stop within {timeout:.0f} s, terminating it', 'error')
+            proc.terminate()
+            proc.join(timeout=5)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(timeout=5)
+
     def stop(self):
         """Stop all processes and clean up resources"""
         if self.is_recording.value:
             self.is_recording.value = False
             self.termination_event.set()
 
-            if self.monitor_process is not None and self.monitor_process.is_alive():
-                self.monitor_process.join(timeout=5)
-                if self.monitor_process.is_alive():
-                    log(f"[{self.__class__.__name__}::stop] Monitor process did not stop within 5 seconds", 'warning')
+            if self.monitor_process is not None:
+                self._stop_process(self.monitor_process, 5, 'Monitor process')
 
             # Stop the producers
             time.sleep(0.1)
             for p in self.producers:
-                if p.is_alive():
-                    p.join(timeout=5)
-                if p.is_alive():
-                    log(f"[{self.__class__.__name__}::stop] Camera producer did not stop in time: {p.camera_sn}", 'error')
+                self._stop_process(p, 5, f'Camera producer {p.camera_sn}')
             log(f"[{self.__class__.__name__}::stop] Camera producers stopped", 'debug')
             self.sync_termination_event.set()
 
             for c in self.consumers:
-                if c.is_alive():
-                    c.join(timeout=60)
-                if c.is_alive():
-                    log(f"[{self.__class__.__name__}::stop] Consumer did not stop in time: {c.cam_name}", 'error')
-                elif c.exitcode not in (None, 0):
+                self._stop_process(c, 60, f'Consumer {c.cam_name}')
+                if c.exitcode not in (None, 0):
                     log(f"[{self.__class__.__name__}::stop] Consumer failed: {c.cam_name} (exit code {c.exitcode})", 'error')
             log(f"[{self.__class__.__name__}::stop] Camera consumers stopped", 'debug')
 
@@ -1808,8 +1844,8 @@ class CaptureSystem:
                 self.nas_termination_event.set()
 
             # Stop the sync process
-            if self.sync_process is not None and self.sync_process.is_alive():
-                self.sync_process.join(timeout=10)
+            if self.sync_process is not None:
+                self._stop_process(self.sync_process, 10, 'Sync process')
                 log(f"[{self.__class__.__name__}::stop] Sync process stopped", 'debug')
 
             # Close shared memory buffers
@@ -1820,11 +1856,8 @@ class CaptureSystem:
 
             # Stop the NAS uploader
             if self.use_nas and self.nas_uploader is not None:
-                if self.nas_uploader.is_alive():
-                    self.nas_uploader.join(60 * 10)
-                if self.nas_uploader.is_alive():
-                    log(f"[{self.__class__.__name__}::stop] NAS uploader did not stop within 10 minutes", 'error')
-                elif self.nas_uploader.exitcode not in (None, 0):
+                self._stop_process(self.nas_uploader, 60 * 10, 'NAS uploader')
+                if self.nas_uploader.exitcode not in (None, 0):
                     log(f"[{self.__class__.__name__}::stop] NAS uploader failed (exit code {self.nas_uploader.exitcode})", 'error')
                 else:
                     log(f"[{self.__class__.__name__}::stop] NAS uploader stopped", 'info')
