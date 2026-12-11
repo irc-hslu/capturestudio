@@ -113,3 +113,17 @@ def test_live_staging_matches_post_capture_staging(capture, cache_root):
     assert (session.capturestudio_cache_path / 'orbbec' / 'cam01' / '.staged').exists()
     assert not live_root.exists()
     assert not session._pipeline.stages, 'adopted live staging must not queue staging again'
+
+
+def test_interrupted_staging_is_staged_again(capture, cache_root):
+    from capture.session import SyncedSession
+    for name in capture.cams:
+        capture.write_batch(name, 0)
+    capture.write_metadata()
+    session = SyncedSession.from_capture(capture.path, session_name='Interrupted_1')
+    for name in capture.cams:
+        partial = session.cam_dir(name) / 'color'
+        partial.mkdir(parents=True)
+        (partial / '000000.jpg').write_bytes(capture.jpegs[(name, '000000')])
+    session.download_from_nas()
+    assert session._pipeline.stages, 'cameras with frames but no completion marker must be staged again'
