@@ -746,12 +746,9 @@ class GSUtils:
             else:
                 rot_bug_fix_version = 'none'
         if 'RGBD2GS'.lower() in checkpoint_path.stem.lower():
-            from sft.gps_impl import GPSLightningModule
-            sd = GPSLightningModule.convert_ckpt(checkpoint_path, checkpoint_path, overwrite=True, return_sd=True)
-        else:
-            sd = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
-        # load model
-        from sft.gps_impl import GPS
+            raise NotImplementedError(f'{checkpoint_path.name} is a Lightning RGBD2GS checkpoint; its converter was not moved into reconstruction.arch.gpsgaussian. Use a gps-*.pth checkpoint.')
+        sd = torch.load(checkpoint_path, map_location='cpu', weights_only=False)
+        from reconstruction.arch.gpsgaussian.wrapper import GPS
         gps_model = GPS(use_raft_stereo=load_raft, do_render=False, scale_head_tanh=scale_head_tanh, scale_head_norm=scale_head_norm, rot_bug_fix_version=rot_bug_fix_version)
         gps_model.load_state_dict(sd)
         log(f'[{cls.__name__}::load_gps] Loaded GPS model from {checkpoint_path} with parameters: scale_head_tanh={scale_head_tanh}, scale_head_norm={scale_head_norm}, rot_bug_fix_version={rot_bug_fix_version}', 'info')
