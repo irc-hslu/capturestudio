@@ -1,0 +1,11 @@
+{
+  "columns": 4,
+  "rows": 6,
+  "board_height": 63.0,
+  "board_width": 42.0,
+  "dictionary": "DICT_4X4_50",
+  "units": "cm",
+  "aruco_scale": 0.74,
+  "inverted": false,
+  "legacy_pattern": false
+}
