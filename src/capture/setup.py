@@ -500,7 +500,7 @@ class SyncProcess(Process):
 
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
-        signal.signal(signal.SIGINT, self.sig_handler)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
 
         processed = [0] * self.num_cameras
         Path(self.file_fpath).parent.mkdir(parents=True, exist_ok=True)
@@ -939,7 +939,7 @@ class MonitorProcess(Process):
     # noinspection PyUnboundLocalVariable
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
-        signal.signal(signal.SIGINT, self.sig_handler)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         video_writer = None
         pool = None
         board_detector = None
@@ -1075,7 +1075,7 @@ class CameraProducer(Process):
     # noinspection PyUnboundLocalVariable
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
-        signal.signal(signal.SIGINT, self.sig_handler)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             # Initialize camera
             ctx = porb.Context()
@@ -1336,7 +1336,7 @@ class StorageConsumer(Process):
 
     def run(self):
         signal.signal(signal.SIGTERM, self.sig_handler)
-        signal.signal(signal.SIGINT, self.sig_handler)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         try:
             if self.save_raw_frames:
                 (self.fs.get_root() / 'raw_color' / self.cam_name).mkdir(parents=True, exist_ok=True)

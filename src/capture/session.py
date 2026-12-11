@@ -1,5 +1,6 @@
 import copy
 import json
+import signal
 import os
 import shutil
 import struct
@@ -1312,6 +1313,7 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         log('Stopping capture...', 'info')
     finally:
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
         session_.stop()
         log('Capture stopped successfully', 'info')
 
