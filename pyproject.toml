@@ -76,9 +76,9 @@ environments = [
 ]
 
 [tool.uv.extra-build-dependencies]
-diff-gauss = ["torch"]
-cc-torch = ["torch"]
-torch-generic-nms = ["torch"]
+diff-gauss = [{ requirement = "torch", match-runtime = true }]
+cc-torch = [{ requirement = "torch", match-runtime = true }]
+torch-generic-nms = [{ requirement = "torch", match-runtime = true }]
 
 [tool.uv.sources]
 torch = [
