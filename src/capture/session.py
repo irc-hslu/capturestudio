@@ -548,7 +548,9 @@ class SyncedSession:
         download_tasks = []
         for nas_cam_folder in nas_cam_folders:
             nas_cam_name = nas_cam_folder.name
-            already_staged = staged_marker(self.capturestudio_cache_path, nas_cam_name).exists() or any((self.cam_dir(nas_cam_name) / 'color').glob('*.jpg'))
+            cam_dir = self.cam_dir(nas_cam_name)
+            staged_before_markers = any((cam_dir / 'color').glob('*.jpg')) and (cam_dir / 'parameters').is_dir() and (cam_dir.parent / 'session_metadata.json').is_file()
+            already_staged = staged_marker(self.capturestudio_cache_path, nas_cam_name).exists() or staged_before_markers
             if already_staged and not force:
                 log(f"[{self.session_name}::download_from_nas] Camera {PathUtils.cache_cam_name(nas_cam_name)} already exists in {self.capturestudio_cache_path}. Skipping download.", 'debug')
                 continue
