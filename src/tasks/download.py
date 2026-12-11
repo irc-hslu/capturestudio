@@ -165,10 +165,18 @@ def _extract_parameters_from_session(session_path: Path, cam_name: str, captures
         Full camera name, e.g. "001 (CL8K14100HK)".
     capturestudio_cache_path : Path
         The camera's cache folder, e.g. /mnt/fdata/CAPTURESTUDIO_CACHE/Thanos_2_Perf_1/orbbec/cam01.
+
+    Raises
+    ------
+    ValueError
+        If the session metadata has no profile for the camera, which happens when it never started streaming.
     """
     with open(session_path / 'session_metadata.json', 'r') as f:
         cam_profiles = json.load(f)['session_metadata']['cam_profiles']
-    _extract_orbbec_parameters_for_cam(capturestudio_cache_path, cam_profiles[PathUtils.cam_serial(cam_name)])
+    serial = PathUtils.cam_serial(cam_name)
+    if serial not in cam_profiles:
+        raise ValueError(f'{cam_name} has no camera profile in {session_path / "session_metadata.json"}: the camera never started streaming in this capture')
+    _extract_orbbec_parameters_for_cam(capturestudio_cache_path, cam_profiles[serial])
 
 
 def _from_nas_raw_to_capturestudio_cache_raw(nas_root: str, orbbec_id: str, cam_name: str, capturestudio_cache_root: str, force: bool = False):

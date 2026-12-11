@@ -1512,7 +1512,7 @@ class LiveStager(Process):
             for cam_name in self.cam_names:
                 download_from_nas(str(self.capture_root.parent), self.capture_root.name, cam_name, str(self.cache_root), str(self.capture_root.parent))
         except Exception as e:
-            log(f'[{self.__class__.__name__}::run] Live staging of {self.cam_names} stopped: {e}. The post-capture download will finish it.', 'warning', exc_info=e)
+            log(f'[{self.__class__.__name__}::run] Live staging of {self.cam_names} stopped: {e}. The post-capture download will finish it.', 'warning', exc_info=None if isinstance(e, ValueError) else e)
 
 
 class CaptureSystem:

@@ -191,7 +191,7 @@ folder has `color/`, `depth/`, `mask/`, `depth_aligned/`, `depth_filtering_bilat
 |-----------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
 | `Too many devices connected`                              | More cameras are plugged in than the config lists. Rerun step 1.3.                                     |
 | `Only k of N configured cameras are connected`            | A camera is missing. Check its USB and sync cables before recording.                                   |
-| Monitor stays black, or a camera folder has no `.h5` files | The primary is not the camera driving the sync cable. Fix `primary` in `c<N>.json` and the prompt.     |
+| Monitor stays black, a camera tile shows 0 fps in red, or a camera folder has no `.h5` files | The primary is not the camera driving the sync cable. Set `primary` in `c<N>.json` to the camera the cable starts from (or pass `--primary-camera`), then rerun. If a camera still shows 0 fps, reboot the cameras. |
 | `Request failed, device response with unknown error!`     | A camera is stuck after a crashed capture. Run `PYTHONPATH=src uv run python src/capture/setup.py --reboot`. |
 | `Buffer overflow - dropping frame` in the capture log     | The disk can't keep up. Record to a faster disk, or lower the depth resolution.                        |
 | `Timestamp-based synchronization failed`                  | The cameras were not hardware-synced during capture. Check the sync cabling and recapture.             |
