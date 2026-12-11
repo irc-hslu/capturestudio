@@ -28,7 +28,6 @@ for RECON_TYPE in ['pcd', 'gs']:
         # Load the dataset
         data_loader_ = MultiSessionDataLoader.for_eval(
             calibration_session_name=CALIBRATION_SESSION_NAME,
-            calibration_method='MultiCamCalib',
             session_names=[SESSION_NAME],
             cam_indices=CAMERAS,
             n_cams_per_sample=-1,
