@@ -124,6 +124,13 @@ class SyntheticCapture:
         (self.path / 'session_metadata.json').write_text(json.dumps(metadata))
 
 
+@pytest.fixture(autouse=True)
+def isolated_out(monkeypatch):
+    """Point ``out/`` at the test run's temporary folder, so tests never write into the repository."""
+    from utils.misc import PathUtils
+    monkeypatch.setattr(PathUtils, 'out_path', classmethod(lambda cls: TEST_ROOT / 'out'))
+
+
 @pytest.fixture
 def cache_root() -> Path:
     """The CaptureStudio cache of the test run. It lives in a temporary folder, never in the configured cache."""
