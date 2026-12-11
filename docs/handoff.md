@@ -177,7 +177,7 @@ All commands are run from the repository root. `--session-name` is the name the 
    `--cam-idx` lists the physical indices of the cameras to reconstruct with. Use `--start-frame` and
    `--total-frames` to reconstruct only part of the performance.
 
-`submit` returns as soon as the job is queued (add `--wait` to block until it finishes). Frames staged during the
+`submit` returns as soon as the job is queued (add `--wait` to block until it finishes). Each session's outputs are linked at `out/ProcessedCaptures/<session name>`. Frames staged during the
 capture are picked up under the session name you give, so unpacking is skipped. Resubmitting the same capture is safe:
 frames that were already processed are skipped. Use `--force` to redo everything from scratch.
 

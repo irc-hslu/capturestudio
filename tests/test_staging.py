@@ -113,6 +113,7 @@ def test_live_staging_matches_post_capture_staging(capture, cache_root):
     assert (session.capturestudio_cache_path / 'orbbec' / 'cam01' / '.staged').exists()
     assert not live_root.exists()
     assert not session._pipeline.stages, 'adopted live staging must not queue staging again'
+    assert session.link_outputs().resolve() == session.capturestudio_cache_path.resolve()
 
 
 def test_interrupted_staging_is_staged_again(capture, cache_root):

@@ -1073,7 +1073,31 @@ class SyncedSession:
 
         result = self._celery_pipeline.apply_async()
         log(f"[{self.session_name}] Submitted pipeline with ID {result.id}.", 'info')
+        self.link_outputs()
         return result
+
+    def link_outputs(self) -> Path:
+        """
+        Link the session's cache folder into ``out/ProcessedCaptures``, next to ``out/Captures``, so its outputs are easy
+        to find.
+
+        An existing link is pointed at the current cache folder; a real file or folder with the same name is left alone.
+
+        Returns
+        -------
+        Path
+            The link, ``out/ProcessedCaptures/<session name>``.
+        """
+        link = PathUtils.out_path() / 'ProcessedCaptures' / self.session_name
+        link.parent.mkdir(parents=True, exist_ok=True)
+        if link.is_symlink():
+            link.unlink()
+        if link.exists():
+            log(f"[{self.session_name}::link_outputs] {link} exists and is not a link; outputs are in {self.capturestudio_cache_path}", 'warning')
+            return link
+        link.symlink_to(self.capturestudio_cache_path, target_is_directory=True)
+        log(f"[{self.session_name}] Outputs: {link} -> {self.capturestudio_cache_path}", 'info')
+        return link
 
     def __repr__(self):
         return (f"SyncedSession(\n"
