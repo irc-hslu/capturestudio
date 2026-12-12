@@ -1,5 +1,6 @@
 import copy
 import functools
+import math
 from pathlib import Path
 from typing import Optional, Tuple, Literal, Union, Dict, List, Any
 from typing_extensions import deprecated
@@ -8,7 +9,6 @@ import cv2
 import numpy as np
 import open3d as o3d
 import torch
-from scipy.spatial import cKDTree
 
 from utils.calib import CalibrationData
 from utils.misc import log, env_get, PathUtils, Str
@@ -492,7 +492,7 @@ class RGBDImage:
             depth_vis[valid_mask] = depth_in_mask
             out_img = cv2.applyColorMap(depth_vis, cv2.COLORMAP_INFERNO if colormap is None else colormap)
         elif feat == 'normals':
-            normal_map = self.normals_from_depth
+            normal_map = self.normals
             normal_map_img = ((normal_map + 1.0) / 2.0 * 255 + 0.5).astype(np.uint8)
             out_img = cv2.cvtColor(normal_map_img, cv2.COLOR_RGB2BGR)
         elif feat == 'disparity':
@@ -1363,10 +1363,137 @@ class PixelPoints:
     def __repr__(self) -> str:
         return f"PointCloud(points_shape={self.points.shape}, colors_shape={self.colors.shape})"
 
+    @staticmethod
+    def _bilateral_pass_w(
+            feat: torch.Tensor,
+            guide_pts: torch.Tensor,
+            src_mask: torch.Tensor,
+            out_mask: torch.Tensor,
+            radius: int,
+            sigma_sp: float,
+            sigma_3d: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run a 1D 3D-bilateral smoothing pass along width (dim=1)."""
+        W = feat.shape[1]
+        num = torch.where(src_mask.unsqueeze(-1), feat, 0.0)
+        den = src_mask.to(torch.float32)
+        inv_2sp2 = 1.0 / (2.0 * sigma_sp * sigma_sp)
+        inv_23d2 = 1.0 / (2.0 * sigma_3d * sigma_3d)
+        for k in range(1, min(radius + 1, W)):
+            sw = math.exp(-(k * k) * inv_2sp2)
+            d2 = ((guide_pts[:, k:] - guide_pts[:, :-k]) ** 2).sum(dim=-1)
+            base_w = sw * torch.exp(-d2 * inv_23d2)
+            w_r = torch.where(src_mask[:, k:], base_w, 0.0)
+            num[:, :-k].add_(w_r.unsqueeze(-1) * feat[:, k:])
+            den[:, :-k].add_(w_r)
+            w_l = torch.where(src_mask[:, :-k], base_w, 0.0)
+            num[:, k:].add_(w_l.unsqueeze(-1) * feat[:, :-k])
+            den[:, k:].add_(w_l)
+        valid_den = out_mask & (den > 1e-12)
+        feat_out = torch.where(valid_den.unsqueeze(-1), num / den.clamp(min=1e-12).unsqueeze(-1), feat)
+        mask_out = out_mask & (src_mask | (den > 1e-12))
+        return feat_out, mask_out
+
+    @classmethod
+    def _bilateral_smooth_grid(
+            cls,
+            feat: torch.Tensor,
+            guide_pts: torch.Tensor,
+            src_mask: torch.Tensor,
+            out_mask: torch.Tensor,
+            radius: int,
+            sigma_sp: float,
+            sigma_3d: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Apply separable H+V 3D-bilateral smoothing on an (H, W, C) grid."""
+        if radius <= 0:
+            return feat, src_mask
+        feat_h, mask_h = cls._bilateral_pass_w(feat, guide_pts, src_mask, out_mask, radius, sigma_sp, sigma_3d)
+        feat_v, mask_v = cls._bilateral_pass_w(
+            feat_h.transpose(0, 1),
+            guide_pts.transpose(0, 1),
+            mask_h.transpose(0, 1),
+            out_mask.transpose(0, 1),
+            radius,
+            sigma_sp,
+            sigma_3d,
+        )
+        return feat_v.transpose(0, 1), mask_v.transpose(0, 1)
+
+    @staticmethod
+    def _finite_diff_w(pts: torch.Tensor, valid: torch.Tensor, max_step: float) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Compute jump-aware central/one-sided spatial differences along width (dim=1)."""
+        H, W, _ = pts.shape
+        du = torch.zeros_like(pts)
+        if W < 2:
+            return du, torch.zeros((H, W), dtype=torch.bool, device=pts.device)
+        step_diff = pts[:, 1:] - pts[:, :-1]
+        step_ok = valid[:, :-1] & valid[:, 1:] & ((step_diff ** 2).sum(dim=-1) <= max_step * max_step)
+        both = torch.zeros((H, W), dtype=torch.bool, device=pts.device)
+        both[:, 1:-1] = step_ok[:, :-1] & step_ok[:, 1:]
+        right_only = torch.zeros((H, W), dtype=torch.bool, device=pts.device)
+        right_only[:, :-1] = step_ok & ~both[:, :-1]
+        left_only = torch.zeros((H, W), dtype=torch.bool, device=pts.device)
+        left_only[:, 1:] = step_ok & ~both[:, 1:]
+        if W >= 3:
+            du[:, 1:-1] = torch.where(both[:, 1:-1].unsqueeze(-1), 0.5 * (pts[:, 2:] - pts[:, :-2]), du[:, 1:-1])
+        du[:, :-1] = torch.where(right_only[:, :-1].unsqueeze(-1), step_diff, du[:, :-1])
+        du[:, 1:] = torch.where(left_only[:, 1:].unsqueeze(-1), step_diff, du[:, 1:])
+        return du, (both | right_only | left_only)
+
+    @classmethod
+    def _estimate_grid_normals(
+            cls,
+            points_np: np.ndarray,
+            valid_np: np.ndarray,
+            extrinsics_c2w: Optional[np.ndarray] = None,
+            pt_radius: int = 6,
+            pt_sigma_sp: float = 3.0,
+            pt_sigma_3d: float = 0.05,
+            max_step: float = 0.08,
+            n_radius: int = 4,
+            n_sigma_sp: float = 2.0,
+            n_sigma_3d: float = 0.05,
+    ) -> np.ndarray:
+        """Estimate smooth camera-facing surface normals directly on the (H, W, 3) pixel grid."""
+        H, W, _ = points_np.shape
+        base_valid = np.ones((H, W), dtype=bool) if valid_np is None else np.asarray(valid_np, dtype=bool)
+        valid_mask = base_valid & np.isfinite(points_np).all(axis=-1)
+        if H < 2 or W < 2 or not np.any(valid_mask):
+            return -np.ones(points_np.shape, dtype=np.float32)
+
+        device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+        with torch.inference_mode():
+            pts_clean = np.where(valid_mask[..., None], points_np, 0.0).astype(np.float32, copy=False)
+            pts = torch.from_numpy(pts_clean).to(device)
+            valid = torch.from_numpy(valid_mask).to(device)
+
+            pts_s, _ = cls._bilateral_smooth_grid(pts, pts, valid, valid, pt_radius, pt_sigma_sp, pt_sigma_3d)
+            du, ok_u = cls._finite_diff_w(pts_s, valid, max_step)
+            dv_t, ok_v_t = cls._finite_diff_w(pts_s.transpose(0, 1), valid.transpose(0, 1), max_step)
+            dv, ok_v = dv_t.transpose(0, 1), ok_v_t.transpose(0, 1)
+
+            n = torch.cross(dv, du, dim=-1)
+            n_norm = torch.linalg.norm(n, dim=-1, keepdim=True)
+            has_n = valid & ok_u & ok_v & (n_norm.squeeze(-1) > 1e-12)
+            n = torch.where(has_n.unsqueeze(-1), n / n_norm.clamp(min=1e-12), 0.0)
+
+            if extrinsics_c2w is not None:
+                cam_c = torch.as_tensor(extrinsics_c2w[:3, 3], device=device, dtype=torch.float32)
+                dot = (n * (cam_c - pts)).sum(dim=-1)
+                n = torch.where((has_n & (dot < 0.0)).unsqueeze(-1), -n, n)
+
+            n_s, _ = cls._bilateral_smooth_grid(n, pts, has_n, valid, n_radius, n_sigma_sp, n_sigma_3d)
+            n_s_norm = torch.linalg.norm(n_s, dim=-1, keepdim=True)
+            final_ok = valid & (n_s_norm.squeeze(-1) > 1e-8)
+            n_s = torch.where(final_ok.unsqueeze(-1), n_s / n_s_norm.clamp(min=1e-8), -1.0)
+            return n_s.cpu().numpy()
+
     @functools.cached_property
     def normals(self) -> np.ndarray:
         """
-        Get the normals of the point cloud. If not available, the normals are estimated using KDTree-based nearest neighbors.
+        Get the normals of the point cloud. If not available in ``features``,
+        estimate smooth camera-facing normals directly from the pixel grid on GPU (or CPU fallback).
 
         Returns
         -------
@@ -1376,77 +1503,8 @@ class PixelPoints:
         if 'normals' in self.features:
             normal_full = self.features['normals']
             normal_full[(normal_full == 0).all(-1)] = -1.0
-        else:
-            pcd_o3d = self.open3d
-            if pcd_o3d.has_normals():
-                normal_valid = np.asarray(pcd_o3d.normals).reshape(self.points.shape[:-1] + (3,))
-            else:
-                pcd_o3d.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(knn=10))
-                # normal_valid = pcd_o3d.normalize_normals().normals
-
-                voxel_size = 0.0025  # tune this based on data scale
-                pcd_for_mesh = pcd_o3d.voxel_down_sample(voxel_size)
-                pcd_for_mesh.estimate_normals(
-                    o3d.geometry.KDTreeSearchParamHybrid(
-                        radius=2 * voxel_size,  # or larger
-                        max_nn=20  # larger support for smoother normals
-                    )
-                )
-                pcd_for_mesh.orient_normals_consistent_tangent_plane(k=50)
-                mesh, densities = o3d.geometry.TriangleMesh.create_from_point_cloud_poisson(
-                    pcd_for_mesh,
-                    depth=7
-                )
-                # Remove low-density garbage
-                densities = np.asarray(densities)
-                density_thresh = np.quantile(densities, 0.01)
-                mesh.remove_vertices_by_mask(densities < density_thresh)
-                # Crop to original bbox
-                bbox = pcd_o3d.get_axis_aligned_bounding_box()
-                mesh = mesh.crop(bbox)
-                # Clean mesh
-                mesh.remove_degenerate_triangles()
-                mesh.remove_duplicated_triangles()
-                mesh.remove_duplicated_vertices()
-                mesh.remove_non_manifold_edges()
-                # Simplify (coarser = smoother)
-                if len(mesh.triangles) > 200_000:
-                    mesh = mesh.simplify_quadric_decimation(target_number_of_triangles=200_000)
-                # Stronger smoothing (geometry)
-                mesh = mesh.filter_smooth_simple(number_of_iterations=5)
-                mesh = mesh.filter_smooth_taubin(number_of_iterations=15)
-                # Recompute vertex normals after smoothing
-                mesh.compute_vertex_normals()
-                mesh_vertices = np.asarray(mesh.vertices, dtype=np.float32)
-                mesh_normals = np.asarray(mesh.vertex_normals, dtype=np.float32)
-                tree = cKDTree(mesh_vertices)
-                points_np = np.asarray(pcd_o3d.points, dtype=np.float32)
-                _, idx = tree.query(points_np, k=1, workers=-1)
-                normal_valid = mesh_normals[idx]
-
-                if self.extrinsics_c2w is not None:
-                    # camera center in world coordinates from c2w
-                    cam_center_w = self.extrinsics_c2w[:3, 3].astype(np.float32)
-
-                    # points in world coordinates, same order as normal_valid
-                    points_w = np.asarray(pcd_o3d.points, dtype=np.float32)
-
-                    # vector from point to camera (so normals will point towards camera)
-                    view_vec = cam_center_w[None, :] - points_w  # shape (N, 3)
-
-                    # dot product between normal and view direction
-                    dot = np.einsum("ij,ij->i", normal_valid, view_vec)
-
-                    # flip normals that are pointing away from the camera
-                    flip_mask = dot < 0.0
-                    normal_valid[flip_mask] *= -1.0
-
-            normal_full = -np.ones_like(self.points, dtype=np.float32)
-            if self.valid is not None:
-                normal_full[self.valid] = normal_valid
-            else:
-                normal_full = normal_valid.reshape(self.points.shape)
-        return normal_full
+            return normal_full
+        return self._estimate_grid_normals(self.points, self.valid, self.extrinsics_c2w)
 
     @functools.cached_property
     def open3d(self) -> o3d.geometry.PointCloud:
