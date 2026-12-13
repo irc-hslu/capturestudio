@@ -16,6 +16,7 @@ jobs:
           python-version: "3.12"
       - name: Install test dependencies
         run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libegl1 libgl1 libgomp1
           uv venv
           uv pip install torch --index-url https://download.pytorch.org/whl/cpu
           uv pip install pytest numpy opencv-python-headless h5py click python-dotenv pytz tqdm humanize pillow colorlog celery toml scipy pandas kornia open3d matplotlib
