@@ -983,9 +983,10 @@ class SyncedSession:
             return self
 
         self.check_cameras_unmoved(calibration_session_name)
+        recon_types, depth_sources = ['pcd', 'gs'], ['bilateral_temporal']
         all_tasks = []
-        for recon_type in ['pcd', 'gs']:
-            for depth_source in ['bilateral_temporal']:
+        for recon_type in recon_types:
+            for depth_source in depth_sources:
                 reconstruction_task = TaskSpec(
                     name=f'reconstruction.{recon_type}_reconstruction',
                     kwargs=dict(
@@ -1022,8 +1023,8 @@ class SyncedSession:
             name='reconstruction.generate_teaser_grid_video',
             kwargs=dict(
                 capturestudio_cache_root=str(self.capturestudio_cache_path),
-                recon_types=['pcd', 'gs'],
-                depth_sources=['bilateral_temporal', 'stereo'],
+                recon_types=recon_types,
+                depth_sources=depth_sources,
                 disparity_estimator_model='raftstereo',
                 start_frame=start_frame,
                 total_frames=total_frames,
