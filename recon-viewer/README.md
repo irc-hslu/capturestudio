@@ -51,7 +51,7 @@ Built with [Next.js (App Router)](https://nextjs.org) and [three.js](https://thr
 1) **Install & run:**
 ```bash
 npm ci
-DATA_ROOT=/path/to/results/reconstructions npm run dev
+DATA_ROOT=/path/to/capturestudio/out/ProcessedCaptures npm run dev
 # or: yarn dev / pnpm dev / bun dev
 ```
 
@@ -65,7 +65,7 @@ Set `DATA_ROOT` to a directory with this layout:
   ...
 ```
 
-The processing pipeline creates `<RESULTS_ROOT>/reconstructions/<session>` links to completed reconstruction folders; point `DATA_ROOT` at `<RESULTS_ROOT>/reconstructions`.
+Point `DATA_ROOT` at the pipeline's `out/ProcessedCaptures`: a session whose folder has a `reconstruction/` subfolder is read from there.
 
 3) Open **http://localhost:3000**.
 

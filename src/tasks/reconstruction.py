@@ -344,18 +344,3 @@ def generate_teaser_grid_video(capturestudio_cache_root: str,
     }
     create_teaser_grid(grid_cfg, force=force)
     return None
-
-
-@app.task(name="reconstruction.link_to_webapp", base=AutoRetryTask)
-def link_to_webapp(capturestudio_cache_root: str, webapp_public_root: str):
-    capturestudio_cache_root = Path(capturestudio_cache_root)
-    all_reconstructions_dir = capturestudio_cache_root / f'reconstruction'
-
-    webapp_public_root = Path(webapp_public_root)
-    webapp_all_reconstructions_dir = webapp_public_root / 'reconstructions'
-    webapp_all_reconstructions_dir.mkdir(parents=True, exist_ok=True)
-    webapp_session_reconstructions_dir = webapp_all_reconstructions_dir / capturestudio_cache_root.name
-
-    # Create a folder named after the session name inside the webapp reconstructions directory, and make it point to the "reconstruction" directory in capturestudio cache
-    if not (webapp_session_reconstructions_dir.exists() or webapp_session_reconstructions_dir.is_symlink()):
-        webapp_session_reconstructions_dir.symlink_to(all_reconstructions_dir, target_is_directory=True)

@@ -17,7 +17,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'src'))
 
 TEST_ROOT = Path(tempfile.mkdtemp(prefix='capturestudio-tests-'))
-for variable in ('CAPTURESTUDIO_CACHE', 'RESULTS_ROOT', 'NAS', 'NAS_CACHE'):
+for variable in ('CAPTURESTUDIO_CACHE', 'NAS', 'NAS_CACHE'):
     os.environ[variable] = str(TEST_ROOT / variable.lower())
 
 DISTORTION = dict(k1=0, k2=0, k3=0, k4=0, k5=0, k6=0, p1=0, p2=0)
