@@ -7,7 +7,6 @@ import numpy as np
 from moviepy import (
     VideoFileClip,
     VideoClip,
-    vfx,
     concatenate_videoclips,
     clips_array
 )
@@ -36,9 +35,9 @@ def create_teaser_rgb_depth_normals_video(cfg, force=False):
     fps = cfg["fps"]
     h_target = cfg["target_height"]
 
-    rgb = VideoFileClip(cfg["paths"]["rgb"]).fx(vfx.resize, height=h_target).set_fps(fps)
-    depth = VideoFileClip(cfg["paths"]["depth"]).fx(vfx.resize, rgb.size).set_fps(fps)
-    norm = VideoFileClip(cfg["paths"]["norm"]).fx(vfx.resize, rgb.size).set_fps(fps)
+    rgb = VideoFileClip(cfg["paths"]["rgb"]).resized(height=h_target).with_fps(fps)
+    depth = VideoFileClip(cfg["paths"]["depth"]).resized(rgb.size).with_fps(fps)
+    norm = VideoFileClip(cfg["paths"]["norm"]).resized(rgb.size).with_fps(fps)
 
     # timeline lengths
     dur = cfg["durations"]
@@ -46,7 +45,7 @@ def create_teaser_rgb_depth_normals_video(cfg, force=False):
     total_len = sum(dur.values())
 
     # trim all sources to cover the full teaser
-    rgb, depth, norm = (c.subclip(0, total_len) for c in (rgb, depth, norm))
+    rgb, depth, norm = (c.subclipped(0, total_len) for c in (rgb, depth, norm))
 
     h, w = rgb.h, rgb.w
     s, L = grid(h, w)
@@ -71,7 +70,7 @@ def create_teaser_rgb_depth_normals_video(cfg, force=False):
         return VideoClip(wrapped, duration=dur).with_fps(fps)
 
     # ── Phase A : RGB only ─────────────────────────────────────────── #
-    phases.append(rgb.subclip(0, dA))
+    phases.append(rgb.subclipped(0, dA))
     t_start += dA
 
     # ── Phase B : RGB → Depth ──────────────────────────────────────── #
@@ -208,7 +207,7 @@ def create_teaser_grid(cfg, force=False):
         txt_clip = (
             ImageClip(np.array(canvas))
             .with_duration(base_clip.duration)
-            .set_position(("left", "top"))
+            .with_position(("left", "top"))
         )
 
         # 4. Composite and return
@@ -223,7 +222,7 @@ def create_teaser_grid(cfg, force=False):
     # All clips should play the same length in a grid.
     # You can choose min(...) to clip the longer ones, or max(...) and .loop() the shorter ones.
     grid_duration = min(c.duration for c in clips)
-    clips = [c.subclip(0, grid_duration) for c in clips]
+    clips = [c.subclipped(0, grid_duration) for c in clips]
 
     # # ── 2. Resize each to its cell size ────────────────────────────────
     # W_cell = W_out // 2
