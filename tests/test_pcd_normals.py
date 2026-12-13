@@ -123,3 +123,16 @@ def test_rgbd_normals_rotation_and_visualize_features():
     rgbd_pre = RGBDImage(rgb=rgb, mask=mask, depth=None, intrinsic=K, extrinsic_w2c=w2c, features={'normals': pre_normals})
     vis_pre = rgbd_pre.visualize_features('normals')
     np.testing.assert_allclose(vis_pre[H // 2, W // 2], [128, 255, 128], atol=1)
+
+
+def test_radius_inliers_drop_isolated_points_and_keep_surfaces():
+    from reconstruction.primitive.pcd import PixelPoints
+    H, W = 64, 64
+    yy, xx = np.meshgrid(np.arange(H), np.arange(W), indexing='ij')
+    points = np.stack([xx * 0.002, yy * 0.002, np.full((H, W), 1.0)], axis=-1)  # (H, W, 3), a 2 mm grid plane
+    points[10, 10, 2] = 1.5
+    points[40, 50, 2] = 0.6
+    valid = np.ones((H, W), dtype=bool)
+    keep = PixelPoints.radius_inliers(points, valid, nb_points=30, radius=0.03)
+    assert not keep[10, 10] and not keep[40, 50]
+    assert keep[20:44, 20:44].all()
