@@ -960,7 +960,7 @@ class SyncedSession:
         """
         import cv2
         import numpy as np
-        from utils.calib import estimate_view_shift_px
+        from utils.misc import estimate_view_shift_px
         calibration_dir = self.capturestudio_cache_root / calibration_session_name / 'orbbec'
         shifts = {}
         for cam_dir in sorted((self.capturestudio_cache_path / 'orbbec').glob('cam*')):
