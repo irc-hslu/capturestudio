@@ -159,6 +159,41 @@ class RGBDImage:
                 f"extrinsic_shape={self.extrinsic_w2c.shape}, "
                 f"valid_pixels_shape={self.mask.shape})")
 
+    def spill_free_mask(self, band_px: int = 10, depth_margin: float = 0.15) -> np.ndarray:
+        """
+        The foreground mask without the background depth that spills inside its edge.
+
+        Depth and color do not line up perfectly at silhouettes (the depth is lower resolution and taken a moment apart
+        from the color), so background depth leaks into the mask along its edge and forms thin strips that follow the
+        silhouette. Pixels within ``band_px`` of the mask edge are compared with the average depth of the mask's interior
+        around them and dropped when they lie more than ``depth_margin`` behind it. Interior pixels are never dropped.
+
+        Parameters
+        ----------
+        band_px : int, optional
+            Width of the band along the mask edge that is checked, in pixels.
+        depth_margin : float, optional
+            How far behind the nearby interior a band pixel may lie before it counts as background, in metres.
+
+        Returns
+        -------
+        np.ndarray
+            Boolean mask of shape (H, W).
+        """
+        mask = self.mask.astype(bool) & (self.depth > 0.0) & np.isfinite(self.depth)
+        if band_px <= 0 or not mask.any():
+            return mask
+        device = 'cuda' if torch.cuda.is_available() else 'cpu'
+        depth = torch.as_tensor(np.nan_to_num(self.depth), device=device, dtype=torch.float32)  # (H, W)
+        interior = cv2.distanceTransform(mask.astype(np.uint8), cv2.DIST_L2, 3) > band_px
+        core = torch.as_tensor(interior, device=device)  # (H, W)
+        window = 4 * band_px + 1
+        core_depth_sum = torch.nn.functional.avg_pool2d((depth * core)[None, None], window, 1, window // 2)[0, 0]  # (H, W)
+        core_share = torch.nn.functional.avg_pool2d(core.float()[None, None], window, 1, window // 2)[0, 0]  # (H, W)
+        reference = core_depth_sum / core_share.clamp(min=1e-6)
+        behind = (core_share > 1e-3) & (depth > reference + depth_margin) & ~core
+        return mask & ~behind.cpu().numpy()
+
     def unproject(self) -> 'PixelPoints':
         """
         Unproject the RGBD image into a 3D point cloud.
@@ -179,7 +214,7 @@ class RGBDImage:
         return PixelPoints(
             pixel_points=pixel_points,
             pixel_colors=pixel_colors,
-            pixel_valid=(self.depth > 0.0) & np.isfinite(self.depth) & self.mask & ~np.isnan(np.asarray(pcd_o3d.points).reshape([*self.depth.shape, 3])).any(-1),
+            pixel_valid=(self.depth > 0.0) & np.isfinite(self.depth) & self.spill_free_mask() & ~np.isnan(np.asarray(pcd_o3d.points).reshape([*self.depth.shape, 3])).any(-1),
             pixel_features=self.features,
             extrinsics_c2w=np.linalg.inv(self.extrinsic_w2c)
         )
