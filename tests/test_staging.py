@@ -132,7 +132,7 @@ def test_interrupted_staging_is_staged_again(capture, cache_root):
 
 def test_view_shift_detects_a_moved_camera_and_ignores_an_unmoved_one():
     import cv2
-    from utils.calib import estimate_view_shift_px
+    from utils.misc import estimate_view_shift_px
     rng = np.random.default_rng(0)
     scene = cv2.GaussianBlur((rng.random((560, 900)) * 255).astype(np.uint8), (5, 5), 0)  # (H, W)
     view = scene[40:520, 60:700]

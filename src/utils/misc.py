@@ -1009,6 +1009,45 @@ def load_torch_extension(name: str, sources: List[Union[str, Path]], extra_cflag
     )
 
 
+def estimate_view_shift_px(image_a: np.ndarray, image_b: np.ndarray, num_features: int = 4000) -> Optional[float]:
+    """
+    How far a camera's view moved between two images of the same static scene, in pixels.
+
+    Features are matched between the images and a RANSAC homography keeps the motion shared by most of the scene, so
+    a person moving in front of the background does not count. The result is the median displacement of the matched
+    background features.
+
+    Parameters
+    ----------
+    image_a : np.ndarray
+        First grayscale image of shape (H, W).
+    image_b : np.ndarray
+        Second grayscale image of shape (H, W), from the same camera.
+    num_features : int, optional
+        How many ORB features to detect in each image.
+
+    Returns
+    -------
+    Optional[float]
+        The median shift in pixels, or None when too few features match to tell.
+    """
+    orb = cv2.ORB_create(num_features)
+    keypoints_a, descriptors_a = orb.detectAndCompute(image_a, None)
+    keypoints_b, descriptors_b = orb.detectAndCompute(image_b, None)
+    if descriptors_a is None or descriptors_b is None:
+        return None
+    matches = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True).match(descriptors_a, descriptors_b)
+    if len(matches) < 20:
+        return None
+    points_a = np.float32([keypoints_a[m.queryIdx].pt for m in matches])  # (M, 2)
+    points_b = np.float32([keypoints_b[m.trainIdx].pt for m in matches])  # (M, 2)
+    _, inliers = cv2.findHomography(points_a, points_b, cv2.RANSAC, 3.0)
+    if inliers is None or inliers.sum() < 20:
+        return None
+    inliers = inliers.ravel() > 0
+    return float(np.median(np.linalg.norm(points_b[inliers] - points_a[inliers], axis=1)))
+
+
 def get_depth_filterer(filter_type: str) -> Optional[Any]:
     """Returns the depth filterer of the given type.
 
