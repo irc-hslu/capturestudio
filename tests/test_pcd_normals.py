@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 
 o3d = pytest.importorskip("open3d")
+pytest.importorskip("pytorch3d")
 
 
 def _pinhole_points(H: int, W: int, depth: np.ndarray, fx: float = 500.0, fy: float = 500.0) -> np.ndarray:
