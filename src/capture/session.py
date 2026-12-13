@@ -938,11 +938,51 @@ class SyncedSession:
         self._pipeline.stages.append(preprocessing_stage)
         return self
 
+    def check_cameras_unmoved(self, calibration_session_name: str, max_shift_px: float = 10.0) -> Dict[str, Optional[float]]:
+        """
+        Warn when a camera moved between the calibration session and this one.
+
+        A camera that is bumped after calibration keeps its old pose in the calibration, so its point cloud no longer
+        lines up with the others and the reconstruction jumps when the view switches cameras. Each camera's first color
+        frame in both sessions is compared, and the background shift is measured.
+
+        Parameters
+        ----------
+        calibration_session_name : str
+            The calibration session, as found in the CaptureStudio cache.
+        max_shift_px : float, optional
+            Largest background shift, in pixels, that still counts as unmoved.
+
+        Returns
+        -------
+        Dict[str, Optional[float]]
+            The shift in pixels per camera folder name, or None where it could not be measured.
+        """
+        import cv2
+        import numpy as np
+        from utils.calib import estimate_view_shift_px
+        calibration_dir = self.capturestudio_cache_root / calibration_session_name / 'orbbec'
+        shifts = {}
+        for cam_dir in sorted((self.capturestudio_cache_path / 'orbbec').glob('cam*')):
+            frames = sorted((cam_dir / 'color').glob('*.jpg'))
+            calibration_frames = sorted((calibration_dir / cam_dir.name / 'color').glob('*.jpg'))
+            if not frames or not calibration_frames:
+                log(f"[{self.session_name}::check_cameras_unmoved] {cam_dir.name}: no color frames in both sessions yet, cannot check whether it moved since {calibration_session_name}", 'debug')
+                continue
+            shift = estimate_view_shift_px(cv2.imread(str(calibration_frames[0]), cv2.IMREAD_GRAYSCALE), cv2.imread(str(frames[0]), cv2.IMREAD_GRAYSCALE))
+            shifts[cam_dir.name] = shift
+            if shift is not None and shift > max_shift_px:
+                intrinsics_path = cam_dir / 'parameters' / 'color_intri.npy'
+                degrees = f" (~{np.degrees(np.arctan(shift / np.load(intrinsics_path)[0, 0])):.1f} deg)" if intrinsics_path.exists() else ''
+                log(f"[{self.session_name}] {cam_dir.name} moved by {shift:.0f} px{degrees} since calibration {calibration_session_name}. Its point cloud will not line up with the other cameras; record a new calibration.", 'warning')
+        return shifts
+
     def reconstruct(self, calibration_session_name: str, start_frame: int, total_frames: int, cam_idx: List[int], orbit_type: Literal['audience', 'interpolated'], force: bool = False, rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None, camera_orbit_velocity: float = 0.3, save_ply: bool = False) -> 'SyncedSession':
         if total_frames == 0:
             log(f"[{self.session_name}::reconstruct] Total frames is 0. Skipping reconstruction.", 'warning')
             return self
 
+        self.check_cameras_unmoved(calibration_session_name)
         all_tasks = []
         for recon_type in ['pcd', 'gs']:
             for depth_source in ['bilateral_temporal']:

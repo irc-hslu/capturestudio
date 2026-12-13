@@ -128,3 +128,14 @@ def test_interrupted_staging_is_staged_again(capture, cache_root):
         (partial / '000000.jpg').write_bytes(capture.jpegs[(name, '000000')])
     session.download_from_nas()
     assert session._pipeline.stages, 'cameras with frames but no completion marker must be staged again'
+
+
+def test_view_shift_detects_a_moved_camera_and_ignores_an_unmoved_one():
+    import cv2
+    from utils.calib import estimate_view_shift_px
+    rng = np.random.default_rng(0)
+    scene = cv2.GaussianBlur((rng.random((560, 900)) * 255).astype(np.uint8), (5, 5), 0)  # (H, W)
+    view = scene[40:520, 60:700]
+    moved = scene[40:520, 90:730]
+    assert estimate_view_shift_px(view, view.copy()) < 1.0
+    assert abs(estimate_view_shift_px(view, moved) - 30.0) < 2.0
