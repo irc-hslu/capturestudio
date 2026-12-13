@@ -139,3 +139,8 @@ def test_view_shift_detects_a_moved_camera_and_ignores_an_unmoved_one():
     moved = scene[40:520, 90:730]
     assert estimate_view_shift_px(view, view.copy()) < 1.0
     assert abs(estimate_view_shift_px(view, moved) - 30.0) < 2.0
+
+
+def test_calibration_utils_import():
+    import utils.calib
+    assert hasattr(utils.calib, 'CaliscopeReader')
