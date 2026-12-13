@@ -82,7 +82,7 @@ app.conf.update(
         "calibration.lift_corners_3d": {"queue": "cpu"},
         "calibration.calibrate_hslu": {"queue": "cpu"},
         "calibration.calibrate_caliscope": {"queue": "cpu"},
-        "reconstruction.pcd_reconstruction": {"queue": "cpu"},
+        "reconstruction.pcd_reconstruction": {"queue": "gpu_light"},
         "reconstruction.gs_reconstruction": {"queue": "gpu"},
         "reconstruction.generate_teaser_video": {"queue": "cpu"},
         "reconstruction.generate_teaser_grid_video": {"queue": "cpu"},
