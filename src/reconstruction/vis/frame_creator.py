@@ -83,8 +83,35 @@ class FrameCreator(metaclass=abc.ABCMeta):
         """
         raise NotImplementedError
 
-    @staticmethod
-    def _visualize_modality(image: RGBDImage, modality: Literal['rgb', 'depth', 'feat']) -> np.ndarray:
+    def _depth_range(self, depth: np.ndarray, valid: np.ndarray, smoothing: float = 0.1) -> Tuple[float, float]:
+        """
+        The depth range the depth colors span, following the scene smoothly across frames.
+
+        The range starts at the 2nd to 98th percentile of the first frame's valid depths and then moves a fraction
+        ``smoothing`` towards each new frame's percentiles, so colors stay stable over time and still fit any rig, whether
+        the subject stands 1 m or 3 m from the cameras. The main view and the camera tiles share it.
+
+        Parameters
+        ----------
+        depth : np.ndarray
+            Depth map of shape (H, W), in metres.
+        valid : np.ndarray
+            Boolean mask of shape (H, W) of the pixels with depth.
+        smoothing : float, optional
+            How far the range moves towards the current frame's percentiles.
+
+        Returns
+        -------
+        Tuple[float, float]
+            The near and far depth, in metres.
+        """
+        if valid.any():
+            near, far = np.percentile(depth[valid], (2, 98))
+            previous = getattr(self, '_depth_range_m', None)
+            self._depth_range_m = (near, far) if previous is None else tuple(p + smoothing * (c - p) for p, c in zip(previous, (near, far)))
+        return getattr(self, '_depth_range_m', (1.0, 3.5))
+
+    def _visualize_modality(self, image: RGBDImage, modality: Literal['rgb', 'depth', 'feat']) -> np.ndarray:
         """
         Visualize the image based on the specified modality.
 
@@ -103,10 +130,10 @@ class FrameCreator(metaclass=abc.ABCMeta):
         if modality == 'rgb':
             out = image.rgb
         elif modality == 'depth':
-            depth_vis = ((image.depth.clip(1.0, 3.5) - 1.0) / 2.5 * 255).astype(np.uint8)
-            depth_in_mask = depth_vis[(depth_vis > 0)]
-            depth_in_mask = 255 - depth_in_mask
-            depth_vis[(depth_vis > 0)] = depth_in_mask
+            valid = (image.depth > 0) & np.isfinite(image.depth)
+            near, far = self._depth_range(image.depth, valid)
+            depth_vis = np.zeros(image.depth.shape, dtype=np.uint8)
+            depth_vis[valid] = (255 - (image.depth[valid].clip(near, far) - near) / max(far - near, 1e-6) * 191).astype(np.uint8)
             depth_image = cv2.cvtColor(cv2.applyColorMap(depth_vis, cv2.COLORMAP_INFERNO), cv2.COLOR_BGR2RGB)
             out = depth_image
         elif modality.startswith('feat'):
