@@ -263,7 +263,7 @@ def generate_teaser_video(capturestudio_cache_root: str,
                           start_frame: int,
                           total_frames: int,
                           force: bool = False):
-    from reconstruction.vis.teaser import create_teaser_video
+    from reconstruction.vis.teaser.teaser_utils import create_teaser_rgb_depth_normals_video
 
     capturestudio_cache_root = Path(capturestudio_cache_root)
     all_reconstructions_dir = capturestudio_cache_root / f'reconstruction'
@@ -301,7 +301,7 @@ def generate_teaser_video(capturestudio_cache_root: str,
             "depth": 0.15,
         },
     }
-    create_teaser_video(cfg, force=force)
+    create_teaser_rgb_depth_normals_video(cfg, force=force)
     return None
 
 
@@ -313,7 +313,7 @@ def generate_teaser_grid_video(capturestudio_cache_root: str,
                                start_frame: int,
                                total_frames: int,
                                force: bool = False):
-    from reconstruction.vis.teaser import create_teaser_grid
+    from reconstruction.vis.teaser.teaser_utils import create_teaser_grid
 
     capturestudio_cache_root = Path(capturestudio_cache_root)
     all_reconstructions_dir = capturestudio_cache_root / f'reconstruction'
