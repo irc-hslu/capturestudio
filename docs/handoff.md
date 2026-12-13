@@ -175,7 +175,10 @@ All commands are run from the repository root. `--session-name` is the name the 
    ```
 
    `--cam-idx` lists the physical indices of the cameras to reconstruct with. Use `--start-frame` and
-   `--total-frames` to reconstruct only part of the performance.
+   `--total-frames` to reconstruct only part of the performance. Add `--save-ply` to also get each camera's cleaned
+   point cloud per frame, in world coordinates (metres), at `reconstruction/pcd_bilateral_temporal/cam<NN>/<frame>.ply`;
+   on an already processed session it only adds the files. Recalibrate whenever a camera is moved or bumped: the
+   calibration must be recorded with the rig exactly as it is for the performance.
 
 `submit` returns as soon as the job is queued (add `--wait` to block until it finishes). Each session's outputs are linked at `out/ProcessedCaptures/<session name>`. Frames staged during the
 capture are picked up under the session name you give, so unpacking is skipped. Resubmitting the same capture is safe:
@@ -196,5 +199,6 @@ folder has `color/`, `depth/`, `mask/`, `depth_aligned/`, `depth_filtering_bilat
 | `Buffer overflow - dropping frame` in the capture log     | The disk can't keep up. Record to a faster disk, or lower the depth resolution.                        |
 | `Timestamp-based synchronization failed`                  | The cameras were not hardware-synced during capture. Check the sync cabling and recapture.             |
 | `undefined symbol` in `torch_generic_nms`, `cc_torch` or `diff_gauss` | A CUDA extension was built against another torch. Run `CUDA_HOME=/usr/local/cuda-12.8 uv sync --reinstall-package torch-generic-nms --reinstall-package cc-torch --reinstall-package diff-gauss` and restart the workers. |
+| The reconstruction jumps when the view switches between cameras | A camera moved after the calibration was recorded (even a light bump of a mount is enough). Record a new calibration and resubmit with it. |
 | A task failed                                             | Look up its traceback in Flower or in the worker's terminal, fix the cause, and resubmit the capture. |
 | Calibration or reconstruction looks off (scale, misaligned cameras, warped edges) | Check lens distortion first. Orbbec says frames arrive undistorted, but our tests on real calibrations disagree: the factory color distortion (`parameters/color_dist.npy`) improves calibration accuracy, and the depth distortion (`depth_dist.npy`, applied in `src/preprocessing/depth/d2c.py`) keeps edge boards at ~1 % size error instead of ~4 %. If your firmware really undistorts, rerun a calibration with each set to zero and compare reprojection RMSE and board size error. |

@@ -14,7 +14,7 @@ bilateral_filter_temporal_cuda = load_torch_extension(
 
 
 # Wrapper function to call the CUDA kernel
-def bilateral_filter_cuda_torch(depth_map, prev_color_image, color_image, prev_mask, mask, prev_depth_map, optical_flow, filter_radius=3, depth_sigma=5.0, rgb_sigma=0.1, temporal_sigma=5.0, temporal_lambda=0.3):
+def bilateral_filter_cuda_torch(depth_map, prev_color_image, color_image, prev_mask, mask, prev_depth_map, optical_flow, filter_radius=3, depth_sigma=5.0, rgb_sigma=0.1, temporal_sigma=5.0, temporal_lambda=0.3, temporal_depth_sigma=20.0):
     # depth_map: [B, 1, H, W]
     # prev_depth_map: [B, 1, H, W]
     # prev_color_image: [B, 3, H, W]
@@ -76,7 +76,8 @@ def bilateral_filter_cuda_torch(depth_map, prev_color_image, color_image, prev_m
         filter_radius,
         rgb_sigma,
         temporal_sigma,
-        temporal_lambda
+        temporal_lambda,
+        temporal_depth_sigma
     )
     return filt_depth.view(B, 1, H, W)
 

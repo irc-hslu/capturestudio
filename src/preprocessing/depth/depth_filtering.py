@@ -99,12 +99,14 @@ class QuantileErosion:
 class BilateralFiltering:
     EROSION_FILTER = None
 
-    def __init__(self, smoothing_alpha: float = 1.0, filter_radius: int = 7, depth_sigma: float = 15.0, rgb_sigma: float = 1.0, temporal_sigma: float = 5.0, filter_in_time: bool = False, iters: int = 1, erosion_filter: str = 'quantile', **erosion_kwargs):
+    def __init__(self, smoothing_alpha: float = 1.0, filter_radius: int = 7, depth_sigma: float = 15.0, rgb_sigma: float = 1.0, temporal_sigma: float = 5.0, temporal_lambda: float = 0.3, temporal_depth_sigma: float = 20.0, filter_in_time: bool = False, iters: int = 1, erosion_filter: str = 'quantile', **erosion_kwargs):
         self.smoothing_alpha = smoothing_alpha
         self.filter_radius = filter_radius
         self.depth_sigma = depth_sigma
         self.rgb_sigma = rgb_sigma
         self.temporal_sigma = temporal_sigma
+        self.temporal_lambda = temporal_lambda
+        self.temporal_depth_sigma = temporal_depth_sigma
         self.filter_in_time = filter_in_time
         self.iters = iters
         self._last_frame = None
@@ -146,7 +148,9 @@ class BilateralFiltering:
                     filter_radius=self.filter_radius,
                     depth_sigma=self.depth_sigma,
                     rgb_sigma=self.rgb_sigma,
-                    temporal_sigma=self.temporal_sigma
+                    temporal_sigma=self.temporal_sigma,
+                    temporal_lambda=self.temporal_lambda,
+                    temporal_depth_sigma=self.temporal_depth_sigma
                 )
             )
             if update_prev_depth:

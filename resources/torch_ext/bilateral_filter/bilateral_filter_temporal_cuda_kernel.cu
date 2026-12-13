@@ -34,7 +34,8 @@ __global__ void bilateral_filter_temporal_kernel(
     const int filter_radius,
     const float rgb_sigma,
     const float temporal_sigma,
-    const float temporal_lambda // sim: new
+    const float temporal_lambda,
+    const float temporal_depth_sigma
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total_pixels = batch_size * height * width;
@@ -173,11 +174,14 @@ __global__ void bilateral_filter_temporal_kernel(
                 (1 - wx) * wy * prev_depth_values[2] +
                 wx * wy * prev_depth_values[3];
 
-            // Temporal weight based on temporal_sigma
-            float temporal_weight = get_gauss(rgb_dist(cur_rgb, prev_rgb_interp), temporal_sigma);
-
-            dsum += prev_depth_interp * temporal_weight * temporal_lambda;
-            fsum += temporal_weight * temporal_lambda;
+            if (fsum != 0.0f) {
+                float spatial_depth = dsum / fsum;
+                float temporal_weight = temporal_lambda
+                    * get_gauss(rgb_dist(cur_rgb, prev_rgb_interp), temporal_sigma)
+                    * get_gauss(spatial_depth - prev_depth_interp, temporal_depth_sigma);
+                filt_depth[offset + y * width + x] = (1.0f - temporal_weight) * spatial_depth + temporal_weight * prev_depth_interp;
+                return;
+            }
         }
     }
 
@@ -202,7 +206,8 @@ void bilateral_filter_temporal_kernel_launcher(
     int filter_radius,
     float rgb_sigma,
     float temporal_sigma,
-    float temporal_lambda   // sim: new
+    float temporal_lambda,
+    float temporal_depth_sigma
 ) {
     int total_pixels = batch_size * height * width;
     int threads_per_block = 256;
@@ -224,7 +229,8 @@ void bilateral_filter_temporal_kernel_launcher(
         filter_radius,
         rgb_sigma,
         temporal_sigma,
-        temporal_lambda // sim: new
+        temporal_lambda,
+        temporal_depth_sigma
     );
 
     cudaError_t err = cudaGetLastError();

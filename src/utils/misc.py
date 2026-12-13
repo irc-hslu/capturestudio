@@ -1033,6 +1033,8 @@ def get_depth_filterer(filter_type: str) -> Optional[Any]:
                 depth_sigma=2.0,
                 rgb_sigma=4.0,
                 temporal_sigma=3.0,
+                temporal_lambda=0.5,
+                temporal_depth_sigma=20.0,
                 iters=3,
                 filter_in_time=filter_type == 'bilateral_temporal',
                 quantile=0.9999,  # outlier removal quantile threshold

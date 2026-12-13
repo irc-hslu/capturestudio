@@ -201,27 +201,16 @@ class CameraOrbit(metaclass=abc.ABCMeta):
             else:
                 yield t_intrinsic, t_extrinsic_c2w, gt_idx_closest, gt_idx_middle
 
-            s += velocity_meters_per_frame
-
+            s += direction * velocity_meters_per_frame
             if s >= total_length:
                 if loop:
                     s = 0.0
                 else:
                     s = total_length
-
-            # s += direction * velocity_meters_per_frame  # velocity is distance per frame
-            # if s >= total_length:
-            #     if loop:
-            #         s = 0
-            #     else:
-            #         s = total_length
-            #         direction = -1
-            # elif s <= 0:
-            #     if loop:
-            #         s = total_length
-            #     else:
-            #         s = 0
-            #         direction = 1
+                    direction = -1
+            elif s <= 0.0:
+                s = 0.0
+                direction = 1
 
     def traverse_normalized(self, num_frames: int, num_loops: float = 1.0, endpoint: bool = False, debug_mode: bool = False) -> Iterator[Tuple[np.ndarray, np.ndarray, int, int]]:
         """
