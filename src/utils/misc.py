@@ -845,16 +845,6 @@ class PathUtils:
         return path
 
     @classmethod
-    def results_path(cls) -> Path:
-        """Returns the path to the `recon_vis` webapp root directory.
-
-        Returns
-        -------
-        Path
-        """
-        return Path(env_get('RESULTS_ROOT', str(cls.out_path())))
-
-    @classmethod
     def webapp_path(cls) -> Path:
         """Returns the path to the `recon_vis` webapp root directory.
 

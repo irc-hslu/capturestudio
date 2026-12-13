@@ -27,7 +27,6 @@ Gaussian splats with the CUDA 12.8 toolkit (PyTorch is built for it), Docker (fo
    | Variable              | What it is                                                                      |
    |-----------------------|---------------------------------------------------------------------------------|
    | `CAPTURESTUDIO_CACHE` | Where processed frames are written. A fast local disk with plenty of space.     |
-   | `RESULTS_ROOT`        | Where reconstructions and videos end up (defaults to `out/`).                   |
    | `TORCH_HOME`          | Where the model checkpoints live. Set it to the `torch_home` folder in the repo. |
 
    Put the `checkpoints.zip` we send you in the repo root and unzip it:

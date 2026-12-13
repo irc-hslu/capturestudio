@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 
 export function getDataRoot(): string | null {
@@ -14,7 +15,10 @@ export function resolveDataPath(root: string, ...segments: string[]): string | n
     }
 
     const resolvedRoot = path.resolve(root);
-    const resolvedPath = path.resolve(resolvedRoot, ...segments);
+    const [session, ...rest] = segments;
+    const reconstructionDir = path.join(resolvedRoot, session, "reconstruction");
+    const sessionDir = fs.existsSync(reconstructionDir) ? reconstructionDir : path.join(resolvedRoot, session);
+    const resolvedPath = path.resolve(sessionDir, ...rest);
     const relativePath = path.relative(resolvedRoot, resolvedPath);
     if (
         !relativePath ||

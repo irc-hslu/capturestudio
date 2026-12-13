@@ -86,7 +86,6 @@ app.conf.update(
         "reconstruction.gs_reconstruction": {"queue": "gpu"},
         "reconstruction.generate_teaser_video": {"queue": "cpu"},
         "reconstruction.generate_teaser_grid_video": {"queue": "cpu"},
-        "reconstruction.link_to_webapp": {"queue": "cpu"},
         "upload.upload_to_nas": {"queue": "cpu"},
     }
 )

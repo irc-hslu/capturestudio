@@ -1031,13 +1031,6 @@ class SyncedSession:
                 force=force,
             )
         )
-        link_to_webapp_task = TaskSpec(
-            name='reconstruction.link_to_webapp',
-            kwargs=dict(
-                capturestudio_cache_root=str(self.capturestudio_cache_path),
-                webapp_public_root=str(PathUtils.results_path())
-            )
-        )
         reconstruction_stage = Stage(
             name='reconstruct',
             parts=[
@@ -1045,7 +1038,6 @@ class SyncedSession:
                     header=GroupSpec(parts=all_tasks),
                     body=GroupSpec(parts=[
                         teaser_grid_task,
-                        link_to_webapp_task,
                     ])
                 )
             ]
