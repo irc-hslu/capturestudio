@@ -35,6 +35,7 @@ def _parse_camera_indices(ctx, param, value):
 @click.option("--start-frame", type=click.IntRange(min=0), default=0, show_default=True)
 @click.option("--total-frames", type=int, default=-1, show_default=True, help="-1 processes all remaining frames.")
 @click.option("--orbit-type", type=click.Choice(["audience", "interpolated"]), default="interpolated", show_default=True)
+@click.option("--save-ply", is_flag=True, help="Also write each camera's cleaned point cloud per frame, in world coordinates, to reconstruction/<type>/camNN/<frame>.ply.")
 @click.option("--excel-sheet", default="Apr_May 2025", show_default=True)
 @click.option("--excel-file", type=click.Path(path_type=Path), default=Path("Capture Sessions.xls"), show_default=True)
 @click.option("--force", is_flag=True, help="Re-stage inputs and force synchronization/reconstruction outputs.")
@@ -51,6 +52,7 @@ def submit_pipeline(
     start_frame: int,
     total_frames: int,
     orbit_type: str,
+    save_ply: bool,
     excel_sheet: str,
     excel_file: Path,
     force: bool,
@@ -95,6 +97,7 @@ def submit_pipeline(
                 cam_idx=cam_idx,
                 orbit_type=orbit_type,
                 force=force,
+                save_ply=save_ply,
             )
 
     result = session.to_celery(export_graph=export_graph, export_format="svg").submit()

@@ -83,7 +83,7 @@ class DatasetVisualizer:
             output_dir / (f'{frame_creator.main_mode_modality}_{frame_creator.satellite_mode_modality}_{frame_creator.satellite_mode_src.replace("gt", "")}'.rstrip('_') + f'_{t_start:04d}_{t_total:03d}.mp4')
             for frame_creator in self.frame_creators
         ]
-        if all(p.exists() for p in output_video_paths) and not force:
+        if all(p.exists() for p in output_video_paths) and not force and not save_ply:
             log(f'[{self.__class__.__name__}::run] Output video files already exists: {output_video_paths}. Skipping dataset visualization.', 'debug')
             return None
 

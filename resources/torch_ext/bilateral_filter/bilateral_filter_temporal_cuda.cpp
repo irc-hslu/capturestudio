@@ -18,7 +18,8 @@ void bilateral_filter_temporal_kernel_launcher(
     int filter_radius,
     float rgb_sigma,
     float temporal_sigma,
-    float temporal_lambda
+    float temporal_lambda,
+    float temporal_depth_sigma
 );
 
 // PyTorch wrapper function that calls the CUDA kernel
@@ -34,7 +35,8 @@ torch::Tensor bilateral_filter_temporal(
     int filter_radius,
     float rgb_sigma,
     float temporal_sigma,
-    float temporal_lambda
+    float temporal_lambda,
+    float temporal_depth_sigma
 ) {
     // Ensure tensors are contiguous
     depth = depth.contiguous();
@@ -82,7 +84,8 @@ torch::Tensor bilateral_filter_temporal(
         filter_radius,
         rgb_sigma,
         temporal_sigma,
-        temporal_lambda
+        temporal_lambda,
+        temporal_depth_sigma
     );
 
     return filt_depth;
