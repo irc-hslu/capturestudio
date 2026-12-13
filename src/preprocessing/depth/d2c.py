@@ -92,7 +92,7 @@ def align_depth_to_color_for_cam(depth_dir: str, out_dir: str, parameters_dir: s
             cx=c_intri[0, 2].item(), cy=c_intri[1, 2].item()
         ),
         color_dist=OBCameraDistortion(
-            model=DistortionModel.OB_DISTORTION_KANNALA_BRANDT4,
+            model=DistortionModel.OB_DISTORTION_BROWN_CONRADY_K6,
             k1=c_dist[0].item(), k2=c_dist[1].item(),
             p1=c_dist[2].item(), p2=c_dist[3].item(),
             k3=c_dist[4].item(), k4=c_dist[5].item(), k5=c_dist[6].item(), k6=c_dist[7].item()
@@ -102,7 +102,7 @@ def align_depth_to_color_for_cam(depth_dir: str, out_dir: str, parameters_dir: s
             trans=extri[:3, 3]
         ),
         depth_unit_mm=1.0,
-        add_target_distortion=False
+        add_target_distortion=True
     )
     aligner.prepare("cuda")  # Upload/precompute coefficient LUTs once.
     todo = [(depth_path, aligned_depth_path) for depth_path, aligned_depth_path in zip(all_depth_files, dest_depth_files)

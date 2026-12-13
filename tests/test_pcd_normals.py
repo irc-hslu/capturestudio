@@ -136,3 +136,20 @@ def test_radius_inliers_drop_isolated_points_and_keep_surfaces():
     keep = PixelPoints.radius_inliers(points, valid, nb_points=30, radius=0.03)
     assert not keep[10, 10] and not keep[40, 50]
     assert keep[20:44, 20:44].all()
+
+
+def test_spill_free_mask_drops_background_on_the_edge_and_keeps_closer_parts():
+    from reconstruction.primitive.pcd import RGBDImage
+    H, W = 120, 120
+    mask = np.zeros((H, W), dtype=bool)
+    mask[20:100, 20:100] = True
+    depth = np.full((H, W), 3.0, dtype=np.float32)
+    depth[mask] = 1.0
+    depth[20:100, 20:23] = 3.0
+    depth[50:60, 50:60] = 0.7
+    K = np.array([[100.0, 0, W / 2], [0, 100.0, H / 2], [0, 0, 1]])
+    rgbd = RGBDImage(rgb=np.zeros((H, W, 3), np.uint8), mask=mask, depth=depth, intrinsic=K, extrinsic_w2c=np.eye(4))
+    keep = rgbd.spill_free_mask(band_px=10, depth_margin=0.15)
+    assert not keep[20:100, 20:23][10:-10].any()
+    assert keep[50:60, 50:60].all()
+    assert keep[30:90, 40:90].all()
