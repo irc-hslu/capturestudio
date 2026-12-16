@@ -725,7 +725,7 @@ class ColorProcessor(object):
             rotate: Optional[Literal['90_CLOCKWISE', '90_COUNTERCLOCKWISE', '180']] = None,
             unrotate_output: bool = False,
 
-            detect_classes: Sequence[str] = ('person', 'guitar', 'guitar band', 'drums', 'chair'),
+            detect_classes: Sequence[str] = ('person', 'guitar', 'guitar band', 'drums'),
             detect_threshold: float = 0.5,
             segment_chunk_size: int = 128,
 
@@ -1282,7 +1282,7 @@ def detect(
         image_path: Union[str, Path],
         rotate: Optional[Literal['90_COUNTERCLOCKWISE', '90_CLOCKWISE', '180']] = None,
         unrotate_output: bool = True,
-        detect_classes: Sequence[str] = ('person', 'guitar', 'guitar band', 'drums', 'chair'),
+        detect_classes: Sequence[str] = ('person', 'guitar', 'guitar band', 'drums'),
         detect_threshold: float = 0.5,
 ) -> List[Dict[str, Union[list, float, str, int]]]:
     """
